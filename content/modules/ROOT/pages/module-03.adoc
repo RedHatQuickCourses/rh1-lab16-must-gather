@@ -1,270 +1,644 @@
-= vSphere IPI - I can not scale up any new nodes
+= Using OpenShift Lightspeed (Insights) to Proactively Analyze a Cluster
 :prewrap!:
 
-A customer reported an issue where none of their new nodes were successfully scaling up and joining the cluster. +
+OpenShift Lightspeed (Insights) is a free tool that runs on your OpenShift cluster that collects a specific data set every 2 hours, anonymizes it, and then sends it to Red Hat to be reviewed. The archives are stored on *SupportShell* allowing Support Engineers and Technical Account Managers to review that data.
 
-.The customer provided the following information:
-************************************************
-We are unable to provision new nodes for this particular cluster. I can confirm that the `Machine` was provisioned successfully based on on an oc describe on the machine, but the node objects are unable to create, so 2 machines are currently stuck in a `Provisioned` state: +
+In this module we will be reviewing how to leverage a tool to parse an *OpenShift Lightspeed (Insights)* archive and proactively analyze any OpenShift cluster.
 
-*ocp-cluster-1-gzg77-compute-a-bt4x7* +
-*ocp-cluster-1-gzg77-compute-b-xcw9x* +
+You can find more details on OpenShift Lightspeed (Insights) and the entire remote health monitoring package in our documentation: link:https://docs.redhat.com/en/documentation/openshift_container_platform/4.20/html/support/remote-health-monitoring-with-connected-clusters[About remote health monitoring]
 
-Other things we've tried: +
-- Restarted the VMs in vSphere +
-- Deleted and re-provisioned the machines which yielded the same results +
+You can find details on what OpenShift Lightspeed (Insights) collects here: link:https://docs.redhat.com/en/documentation/openshift_container_platform/4.20/html/support/remote-health-monitoring-with-connected-clusters[Showing data collected by remote health monitoring]
 
-We recently patched this cluster to from *4.14.27* to *4.14.37*. Previous scale-ups from 3 days ago were successful.
-************************************************
+You can also review the source code to see additional information on what is collected here: link:https://github.com/openshift/insights-operator/blob/master/pkg/gatherers/clusterconfig/gather_most_recent_metrics.go[GitHub: Insights Operator - gather_most_recent_metrics.go]
 
-[#checknodes]
-== Check the `nodes` and the `machines`
+[#gettingstarted]
+== The ocp_insights.py script
+With this script we will be able to parse the insights archive, review customer namespace memory usage, look for namespaces with overlapping UIDs, review storage classes, and look at etcd metrics.
 
-. Change directory into the provided `must-gather` in the `Module3` folder
-
-. Using the `omc use` command, set the `Module3` `must-gather` to the current in use archive
-
-. Check the cluster `nodes` and cluster `machines` to verify the nodes do not exist and the machines do
-
-.*Click to show some commands if you need a hint*
-[%collapsible]
-====
-[source,bash]
+[.wrap,console,role=execute]
 ----
 cd ~/Module3/
 ----
 
-[source,bash]
+[.wrap,console,role=execute]
 ----
-omc use module3-must-gather.local/
-
-Must-Gather  : /home/lab-user/Module3/module3-must-gather.local/quay-io-openshift-release-dev-ocp-v4-0-art-dev-sha256-2ae072de711dec29d9a8568e8e31f4fccdd64512737ee5baff636d7da5a1f4f3
-Project      : default
-ApiServerURL : https://api.ocp-cluster-1.paas.is.exampledev.com:6443
-Platform     : VSphere
-ClusterID    : 3bdf9a64-4e53-4c25-9f23-1e64eda92c13
+ocp_insights.py -h
 ----
 
 [source,bash]
 ----
-omc get nodes
+usage: ocp_insights.py [-h] [--id ID] [--file FILE] [--alerts] [--customer_memory] [--etcd_metrics] [--events] [--list] [--extract] [--cluster_info] [--node_info] [--cluster_operators]
 
-NAME                                  STATUS   ROLES              AGE    VERSION
-ocp-cluster-1-gzg77-compute-a-2j74v   Ready    compute-a,worker   2y     v1.27.16+03a907c
-ocp-cluster-1-gzg77-compute-a-4q8r8   Ready    compute-a,worker   1y     v1.27.16+03a907c
-ocp-cluster-1-gzg77-compute-a-62gr8   Ready    compute-a,worker   2y     v1.27.16+03a907c
-ocp-cluster-1-gzg77-compute-a-cddz8   Ready    compute-a,worker   359d   v1.27.16+03a907c
-ocp-cluster-1-gzg77-compute-a-dzt5r   Ready    compute-a,worker   2y     v1.27.16+03a907c
+OpenShift Insights Cluster Report.
+
+options:
+  -h, --help           show this help message and exit
+  --id ID              ClusterID of a connected cluster used to find all connected Clusters
+  --file FILE          Use a specific Insights Archive File; must specify full path.
+  --alerts             Prints out Alerts in valid JSON
+  --customer_memory    Prints Customer Namespace memory usage.
+  --etcd_metrics       Prints etcd Slow Apply metrics for all Insights Archives for the cluster.
+  --events             Prints namespace events if they exist.
+  --list               List available archives for a specific cluster. Must be used with --id option. Can be combined with --extract.
+  --extract            Extract archive for a specific cluster to user home directory. Must be used with --id option. Can be combined with --list to select which archive to extract.
+  --cluster_info       Prints only cluster information (ID, name, version, platform, network, encryption, etc.).
+  --node_info          Prints only node information (name, status, role, version, OS, CPU, memory).
+  --cluster_operators  Prints only cluster operator information (name, version, status).
+----
+
+[#whatisoutput]
+== What is in the output?
+. This script was written with the intention to parse Insights Archives to display the data the same way it is output by OpenShift's CLI. *All of the following information* is output when running the script unless specifically stated below.
+
+* We include the following information:
+** ClusterVersion
+** Channel
+** Previously Installed Versions
+** Platform
+*** VMware, AWS, Nutanix, IBMCloud, etc
+** NetworkType
+** Proxy Configuration
+** Ingress and API IP Addresses
+** etcd Encryption
+** Audit Profile
+** Node Information
+*** Name, State, Role, Created Date, Version, OS, CPU, and Memory
+** Cluster Operator status with the same output as *oc get clusteroperators*
+** Installed Operators
+** Installed OLM Operators
+*** Display Name, Version, and Namespace
+** MachineConfigPools
+** MachineSets
+** Failing Pods
+** Alerts
+** PodNetworkConnectivityChecks
+** Namespace Events^
+** Alerts in JSON^
+** Customer Namespace Memory Usage^
+
+* ^ Indicates an additional flag is needed to view the data.
+
+[#cluster_info]
+== Cluster Information
+
+The *--cluster_info* option shows a detailed break down of the high level information regarding your cluster including *ID*, *Name*, *Version*, *Channel*, *Cluster Status*, *Platform*, *Install Type*, and more.
+
+.Viewing Cluster Information
+[.wrap,console,role=execute]
+----
+ocp_insights.py --cluster_info --file ./Cluster_1/insights.tar.gz
 ----
 
 [source,bash]
 ----
-omc get machines -A
+Cluster ID: DB08D743-5559-4259-8ABB-7C5B528439B7
+Cluster Name: prod.example.com
+Cluster Version: 4.15.57
+Channel: stable-4.15
+Previous Versions: 4.15.57, 4.15.44, 4.15.43, 4.15.37, 4.15.24, 4.15.20, 4.15.19, 4.15.18, 4.15.17, 4.15.15, 4.15.14, 4.15.13,
+4.15.12, 4.15.11, 4.14.23, 4.14.21, 4.13.40, 4.12.55, 4.11.59, 4.11.57, 4.11.56, 4.11.55, 4.11.54, 4.11.53, 4.11.50, 4.11.49,
+4.11.48, 4.11.30, 4.10.37
+Cluster Status: Failing
+Reason: ClusterOperatorDegraded
+Message: Cluster operator authentication is degraded
+Platform: None
+Install Type: UPI
+Network Type: OVNKubernetes
+IPsec: Enabled
+Proxy Settings:
+   HTTP:  False
+   HTTPS: False
 
-NAMESPACE               NAME                                  PHASE         TYPE   REGION   ZONE   AGE    NODE                   PROVIDERID                            STATE
-openshift-machine-api   ocp-cluster-1-gzg77-compute-a-2j74v   Running                              2y     2022-03-23T19:44:38Z   ocp-cluster-1-gzg77-compute-a-2j74v   vsphere://420b6a2d-d0e3-834c-b523-1bb39344ddc8
-openshift-machine-api   ocp-cluster-1-gzg77-compute-a-4q8r8   Running                              1y     2023-09-06T10:57:05Z   ocp-cluster-1-gzg77-compute-a-4q8r8   vsphere://420bf268-d18f-6b4e-fb17-670b887854a5
-openshift-machine-api   ocp-cluster-1-gzg77-compute-a-62gr8   Running                              2y     2022-03-25T15:30:39Z   ocp-cluster-1-gzg77-compute-a-62gr8   vsphere://420b952a-7fed-c326-3461-9b7019bc323b
-openshift-machine-api   ocp-cluster-1-gzg77-compute-a-bt4x7   Provisioned                          35d    2024-10-10T19:09:17Z                                         vsphere://420b9119-e619-59af-dcc7-39c302ff0ca1
-openshift-machine-api   ocp-cluster-1-gzg77-compute-b-xcw9x   Provisioned                          35d    2024-10-10T19:09:29Z                                         vsphere://420b850c-f157-ce13-a8f0-1158bf6d9291
-openshift-machine-api   ocp-cluster-1-gzg77-compute-b-zgv6w   Running                              1y     2023-11-09T17:58:13Z   ocp-cluster-1-gzg77-compute-b-zgv6w   vsphere://420b7b50-6523-b7f1-1592-a84640e25a5f
-----
-====
-
-You will see that the 2 identified nodes do not exist, while the `Machines` output, they do exist.
-
-[#checkmachineapi]
-== Check the `Machine API`
-
-Knowing that the `Machine API` is responsible for the lifecycle of provisioning new `Machines`, we want to check if there are any issues.
-
-. Using `omc`, change the the `machine-api` project
-. Get a list of all of the `pods` in the `project`
-. Check the logs of the pods for any issues related to our 2 machines
-
-.*Click to show some commands if you need a hint*
-[%collapsible]
-====
-[source,bash]
-----
-omc project openshift-machine-api
-
-Now using project "openshift-machine-api" on must-gather "/home/lab-user/Module3/module3-must-gather.local/quay-io-openshift-release-dev-ocp-v4-0-art-dev-sha256-2ae072de711dec29d9a8568e8e31f4fccdd64512737ee5baff636d7da5a1f4f3".
+etcd Encryption: AES-CBC
+Audit Profile: Default
 ----
 
-[source,bash]
-----
-omc get pods
+[#node_info]
+== Node Information
 
-NAME                                                  READY   STATUS    RESTARTS   AGE
-cluster-autoscaler-operator-5b7bb6db5c-nr8x6          2/2     Running   0          36d
-cluster-baremetal-operator-6dcfc556c6-xb4cm           2/2     Running   0          36d
-control-plane-machine-set-operator-655468bfc7-pn6nq   1/1     Running   0          36d
-machine-api-controllers-7d58464879-rz45f              7/7     Running   0          36d
-machine-api-operator-dbb5d5c9c-ht597                  2/2     Running   0          36d
-----
-
-[source,bash]
-----
-omc logs machine-api-controllers-7d58464879-rz45f -c machine-controller | grep 'ocp-cluster-1-gzg77-compute-a-bt4x7'
-
-2024-10-10T20:13:32.498063101Z I1010 20:13:32.498026       1 controller.go:164] ocp-cluster-1-gzg77-compute-a-bt4x7: reconciling Machine
-2024-10-10T20:13:32.498129017Z I1010 20:13:32.498122       1 actuator.go:113] ocp-cluster-1-gzg77-compute-a-bt4x7: actuator checking if machine exists
-2024-10-10T20:13:32.507828077Z I1010 20:13:32.507736       1 reconciler.go:308] ocp-cluster-1-gzg77-compute-a-bt4x7: already exists
-2024-10-10T20:13:32.507828077Z I1010 20:13:32.507750       1 controller.go:290] ocp-cluster-1-gzg77-compute-a-bt4x7: reconciling machine triggers idempotent update
-2024-10-10T20:13:32.507828077Z I1010 20:13:32.507755       1 actuator.go:128] ocp-cluster-1-gzg77-compute-a-bt4x7: actuator updating machine
-2024-10-10T20:13:32.823437804Z I1010 20:13:32.823400       1 reconciler.go:1308] ocp-cluster-1-gzg77-compute-a-bt4x7: Reconciling attached tags
-2024-10-10T20:13:32.972484952Z I1010 20:13:32.972447       1 reconciler.go:486] ocp-cluster-1-gzg77-compute-a-bt4x7: reconciling machine with cloud state
-2024-10-10T20:13:33.366209440Z I1010 20:13:33.366171       1 reconciler.go:494] ocp-cluster-1-gzg77-compute-a-bt4x7: reconciling providerID
-2024-10-10T20:13:33.367920675Z I1010 20:13:33.367901       1 reconciler.go:499] ocp-cluster-1-gzg77-compute-a-bt4x7: reconciling network
-2024-10-10T20:13:33.371358675Z I1010 20:13:33.371343       1 reconciler.go:604] ocp-cluster-1-gzg77-compute-a-bt4x7: reconciling network: IP addresses: [{InternalIP 127.0.0.1} {InternalIP x-ipv6-0000000021-x} {InternalDNS ocp-cluster-1-gzg77-compute-a-bt4x7}]
-2024-10-10T20:13:33.371383423Z I1010 20:13:33.371377       1 reconciler.go:504] ocp-cluster-1-gzg77-compute-a-bt4x7: reconciling powerstate annotation
-2024-10-10T20:13:33.372682772Z I1010 20:13:33.372665       1 reconciler.go:1154] ocp-cluster-1-gzg77-compute-a-bt4x7: Updating provider status
-2024-10-10T20:13:33.375232561Z I1010 20:13:33.375208       1 machine_scope.go:104] ocp-cluster-1-gzg77-compute-a-bt4x7: patching machine
-2024-10-10T20:13:33.392194224Z I1010 20:13:33.392128       1 controller.go:318] ocp-cluster-1-gzg77-compute-a-bt4x7: has no node yet, requeuing
-----
-====
-
-Checking each `container` in each `pod` with `omc` can be tedious and time consuming, so lets accelerate our debugging.
-
-. Change directory into the `namespace` folder for the `machine-api` project in the `must-gather`
-
-. Using find and grep, review all of the `machine-api` data for our missing node with a single command
-
-.*Click to show some commands if you need a hint*
-[%collapsible]
-====
-[source,bash]
-----
-cd ~/Module3/module3-must-gather.local/quay-io-openshift-release-dev-ocp-v4-0-art-dev-sha256-2ae072de711dec29d9a8568e8e31f4fccdd64512737ee5baff636d7da5a1f4f3/namespaces/openshift-machine-api
-----
-
-[source,bash]
-----
-find . -type f | xargs grep -si 'ocp-cluster-1-gzg77-compute-a-bt4x7' | more
-----
-====
-
-Looking at all of the data broadly, do you see any issues or does it look like the `machine-api` is doing its job?
-
-.*Click to show some commands if you need a hint*
-[%collapsible]
-====
-[source,text]
-----
-./pods/machine-api-controllers-7d58464879-rz45f/nodelink-controller/nodelink-controller/logs/current.log:2024-10-10T19:24:40.699397659Z I1010 19:24:40.699389       1 nodelink_controller.go:378] Finding node from machine "ocp-cluster-1-gzg77-compute-a-bt4x7" by IP
-./pods/machine-api-controllers-7d58464879-rz45f/nodelink-controller/nodelink-controller/logs/current.log:2024-10-10T19:24:40.699397659Z I1010 19:24:40.699391       1 nodelink_controller.go:383] Found internal IP for machine "ocp-cluster-1-gzg77-compute-a-bt4x7": "127.0.0.1"
-./pods/machine-api-controllers-7d58464879-rz45f/nodelink-controller/nodelink-controller/logs/current.log:2024-10-10T19:24:40.699406150Z I1010 19:24:40.699396       1 nodelink_controller.go:407] Matching node not found for machine "ocp-cluster-1-gzg77-compute-a-bt4x7" with internal IP "127.0.0.1"
-./pods/machine-api-controllers-7d58464879-rz45f/nodelink-controller/nodelink-controller/logs/current.log:2024-10-10T19:24:40.699406150Z I1010 19:24:40.699401       1 nodelink_controller.go:331] No-op: Node for machine "ocp-cluster-1-gzg77-compute-a-bt4x7" not found
-----
-
-Based on this data, we only see `INFO` level logs. Nothing looks problematic and all indications are that the `machine-api` is simply waiting for the `Node` to register.
-====
-
-[#checkserver]
-== Check the server
-
-If the machine-api is not the issue and we still do not have a node, ask yourself the next question: "Where does the `Node` come from?"
-
-.*Click to show some commands if you need a hint*
-[%collapsible]
-====
-************************************************
-The node is registered with the API Server when the kubelet successfully starts on the provisioned server. If the `machine-api` is fine and we still do not have a new `node`, the next step is to see if there is an issue with the `kubelet` or the `server/virtual machihe` itself.
-************************************************
-====
-
-If you need to `debug` the `server`, what information are you going to ask for from the `customer`?
-
-.*Click to show some commands if you need a hint*
-[%collapsible]
-====
-************************************************
-Ask the customer for a sosreport for more complex nodes issue or in this case, to keep it simple, ask them for the journal.
-************************************************
+The *--node_info* option displays all of the node information, including *Node Name*, *Node Status*, *Role(s)*, *Creation Date*, *Kubelet Version*, *CoreOS Version* and the *CPU* and *Memory* details of each server.
 
 [TIP]
 =====
-You can ask a customer use the `oc` command to collect node level logs instead of manually collecting a sosreport or journal entries:
-
-Collect the journal from `worker-0`: +
-`oc adm node-logs worker-0.example.redhat.com > ocp-node-zxc3456-journal.out`
-
-Collect the `kubelet` log from all workers: +
-`oc adm node-logs --role worker -u kubelet > ocp-all-worker-kubelet.out`
+The total memory returned, is the memory available to the Kubelet and not necessarily equal to the physical amount of memory on the node.
 =====
 
-====
-
-Once you get that data back from the customer, let's review it. Change back to the Module3 root directory and review the file `ocp-node-zxc3456-journal.out` that was provided by the customer.
+.Viewing Node Information
+[.wrap,console,role=execute]
+----
+ocp_insights.py --node_info --file ./Cluster_2/insights.tar.gz
+----
 
 [source,bash]
 ----
-cd ~/Module3/
+Node Information:
+
+NAME         READY  ROLE                  CREATED ON           VERSION           OS                                                     CPU  MEMORY
+master0-dev  True   control-plane,master  2024-05-11 07:30:21  v1.29.10+67d3387  Red Hat Enterprise Linux CoreOS 416.94.202412170927-0  6    31 GB
+master1-dev  True   control-plane,master  2024-05-11 07:30:23  v1.29.10+67d3387  Red Hat Enterprise Linux CoreOS 416.94.202412170927-0  6    31 GB
+master2-dev  True   control-plane,master  2024-05-11 07:30:20  v1.29.10+67d3387  Red Hat Enterprise Linux CoreOS 416.94.202412170927-0  6    31 GB
+infra0-dev   True   infra                 2024-05-11 07:48:46  v1.29.10+67d3387  Red Hat Enterprise Linux CoreOS 416.94.202412170927-0  4    16 GB
+infra1-dev   True   infra                 2024-05-11 07:48:45  v1.29.10+67d3387  Red Hat Enterprise Linux CoreOS 416.94.202412170927-0  4    16 GB
+infra2-dev   True   infra                 2024-05-11 07:48:43  v1.29.10+67d3387  Red Hat Enterprise Linux CoreOS 416.94.202412170927-0  4    16 GB
+worker0-dev  True   worker                2024-05-11 07:48:40  v1.29.10+67d3387  Red Hat Enterprise Linux CoreOS 416.94.202412170927-0  12   79 GB
+worker1-dev  True   worker                2024-05-11 07:48:41  v1.29.10+67d3387  Red Hat Enterprise Linux CoreOS 416.94.202412170927-0  12   79 GB
+worker2-dev  True   worker                2024-05-12 11:15:08  v1.29.10+67d3387  Red Hat Enterprise Linux CoreOS 416.94.202412170927-0  12   79 GB
+worker3-dev  True   worker                2025-01-22 15:47:13  v1.29.10+67d3387  Red Hat Enterprise Linux CoreOS 416.94.202412170927-0  12   79 GB
+worker4-dev  True   worker                2025-01-22 16:19:06  v1.29.10+67d3387  Red Hat Enterprise Linux CoreOS 416.94.202412170927-0  12   79 GB
+worker5-dev  True   worker                2025-01-22 16:53:23  v1.29.10+67d3387  Red Hat Enterprise Linux CoreOS 416.94.202412170927-0  12   79 GB
 ----
 
-.*Click to show some commands if you need a hint*
-[%collapsible]
-====
-Looking at the `journal`, there are a log of `Error` logs indicating there is an issue on the `server`. The `server` can not reach the `registry` during `kubelet` startup.
+[#cluster_operators]
+== Cluster Operators
 
-[source,text]
+The *--cluster_operators* returns the same output as running *oc get clusteroperators* or *oc get co*. All Cluster Operators are returned with the *Name*, *Version*, *Status*, and the *Reason* if the operator is having issues.
+
+.Viewing Cluster Operators
+[.wrap,console,role=execute]
 ----
-Oct 10 19:24:19 ocp-wdc-np-int-1-gzg77-compute-b-xcw9x sh[1868]: Error: Error initializing source docker://quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:a7fd354bc74b0a0db6b0780442971d75d2effbc6fefb207eaccf82e5210182b0: (Mirrors also failed: [quay-io-docker-remote.registry.example.com/openshift-release-dev/ocp-v4.0-art-dev@sha256:a7fd354bc74b0a0db6b0780442971d75d2effbc6fefb207eaccf82e5210182b0: error pinging docker registry quay-io-docker-remote.registry.example.com: Get "https://quay-io-docker-remote.registry.example.com/v2/": dial tcp: lookup quay-io-docker-remote.registry.example.com on [::1]:53: read udp [::1]:48863->[::1]:53: read: connection refused]): quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:a7fd354bc74b0a0db6b0780442971d75d2effbc6fefb207eaccf82e5210182b0: error pinging docker registry quay.io: Get "https://quay.io/v2/": proxyconnect tcp: dial tcp: lookup proxyn2-server.is.example.com on [::1]:53: read udp [::1]:49059->[::1]:53: read: connection refused
+ocp_insights.py --cluster_operators --file ./Cluster_1/insights.tar.gz
 ----
 
-If you look closely, it's a lookup `UDP` issue on `port 53` which suggests this is a `DNS` issue.
-
-Ask the customer to check if their `resolv.conf` is correct or if there are any other current known issue within the corporate network that could cause this.
-====
-
-Based on that knowledge, and knowing that nodes had been provisioning successfully a few days earlier, we can continue to check for other issues in the `journal` related to the `networking` that could contribute to the problem.
-
-.*Click to show some commands if you need a hint*
-[%collapsible]
-====
-
-As the node is starting up, we can see issues with the `nm-dispatcher` experiencing a failure with a script:
-
-[source,text]
+[source,bash]
 ----
-Oct 10 19:24:18 ocp-wdc-np-int-1-gzg77-compute-b-xcw9x systemd[1]: on-prem-resolv-prepender.service: Service has Restart= setting other than no, which isn't allowed for Type=oneshot services. Refusing.
-Oct 10 19:24:18 ocp-wdc-np-int-1-gzg77-compute-b-xcw9x nm-dispatcher[1836]: Failed to start on-prem-resolv-prepender.service: Unit on-prem-resolv-prepender.service has a bad unit file setting.
-Oct 10 19:24:18 ocp-wdc-np-int-1-gzg77-compute-b-xcw9x nm-dispatcher[1836]: See system logs and 'systemctl status on-prem-resolv-prepender.service' for details.
-Oct 10 19:24:18 ocp-wdc-np-int-1-gzg77-compute-b-xcw9x nm-dispatcher[1836]: NM resolv-prepender: Timeout occurred
-Oct 10 19:24:18 ocp-wdc-np-int-1-gzg77-compute-b-xcw9x nm-dispatcher[1836]: req:4 'up' [ens192], "/etc/NetworkManager/dispatcher.d/30-resolv-prepender": complete: failed with Script '/etc/NetworkManager/dispatcher.d/30-resolv-prepender' exited with error status 1.
+Cluster Operators:
+
+NAME                                      VERSION  AVAILABLE  PROGRESSING  DEGRADED  REASON
+authentication                            4.15.57  True       False        True      OAuthServerConfigObservationDegraded: error validating configMap openshift-config/ca-config-map: certificate expired:...
+baremetal                                 4.15.57  True       False        False
+cloud-controller-manager                  4.15.57  True       False        False
+cloud-credential                          4.15.57  True       False        False
+cluster-autoscaler                        4.15.57  True       False        False
+config-operator                           4.15.57  True       False        False
+console                                   4.15.57  True       False        False
+control-plane-machine-set                 4.15.57  True       False        False
+csi-snapshot-controller                   4.15.57  True       False        False
+dns                                       4.15.57  True       True         False     DNS "default" reports Progressing=True: "Have 26 available DNS pods, want 27."
+etcd                                      4.15.57  True       False        False
+image-registry                            4.15.57  True       False        False
+ingress                                   4.15.57  True       False        False
+insights                                  4.15.57  True       False        False
+kube-apiserver                            4.15.57  True       False        False
+kube-controller-manager                   4.15.57  True       False        False
+kube-scheduler                            4.15.57  True       False        False
+kube-storage-version-migrator             4.15.57  True       False        False
+machine-api                               4.15.57  True       False        False
+machine-approver                          4.15.57  True       False        False
+machine-config                            4.15.57  True       False        False
+marketplace                               4.15.57  True       False        False
+monitoring                                4.15.57  True       False        False
+network                                   4.15.57  True       True         False     DaemonSet "/openshift-multus/multus" is not available (awaiting 1 nodes) DaemonSet "/openshift-multus/network-metrics..."
+node-tuning                               4.15.57  True       False        False
+openshift-apiserver                       4.15.57  True       False        False
+openshift-controller-manager              4.15.57  True       False        False
+openshift-samples                         4.15.57  True       False        False
+operator-lifecycle-manager                4.15.57  True       False        False
+operator-lifecycle-manager-catalog        4.15.57  True       False        False
+operator-lifecycle-manager-packageserver  4.15.57  True       False        False
+service-ca                                4.15.57  True       False        False
+storage                                   4.15.57  True       False        False
 ----
-====
 
-Now that you have a specific issue to investigate, the first question you should ask is: "Is this a known issue?"
+[#events]
+== Namespace Events
 
-[#findtheissue]
-== Finding the Issue
+The *--events* option returns any events collected by the Insights Operator when the archive was recreated.
 
-To check for known issues, what resources would you use?
+.Viewing Namespace Events
+[.wrap,console,role=execute]
+----
+ocp_insights.py --events --file ./Cluster_2/insights.tar.gz
+----
 
-.*Click to show some commands if you need a hint*
-[%collapsible]
-====
+[source,bash]
+----
+Namespace Errors:
 
-************************************************
-A Google search for `redhat + Service has Restart= setting other than no, which isn't allowed for Type=oneshot services.` gives you a top result KCS article `Openshift 4 Issue scaling up the machineset`.
+NAMESPACE                          TYPE     REASON                        TIME
+openshift-authentication-operator  Warning  OpenShiftAPICheckFailed       2025-11-17 22:23:11
+openshift-authentication-operator  Warning  OpenShiftAPICheckFailed       2025-11-17 22:23:11
+openshift-oauth-apiserver          Warning  Unhealthy                     2025-11-17 21:09:54
+openshift-oauth-apiserver          Warning  Unhealthy                     2025-11-17 21:39:58
+openshift-oauth-apiserver          Warning  ProbeError                    2025-11-17 21:39:58
+openshift-oauth-apiserver          Warning  Unhealthy                     2025-11-17 22:49:50
+openshift-oauth-apiserver          Warning  FailedToUpdateEndpointSlices  2025-11-17 22:49:58
+openshift-oauth-apiserver          Warning  Unhealthy                     2025-11-17 22:50:00
+openshift-oauth-apiserver          Warning  ProbeError                    2025-11-17 22:50:01
+openshift-oauth-apiserver          Warning  Unhealthy                     2025-11-17 22:50:17
+openshift-oauth-apiserver          Warning  ProbeError                    2025-11-17 22:50:22
+openshift-oauth-apiserver          Warning  Unhealthy                     2025-11-17 22:50:22
+openshift-oauth-apiserver          Warning  Unhealthy                     2025-11-17 22:59:51
+openshift-oauth-apiserver          Warning  ProbeError                    2025-11-17 22:59:52
+openshift-oauth-apiserver          Warning  ProbeError                    2025-11-17 23:00:24
+openshift-oauth-apiserver          Warning  ProbeError                    2025-11-17 23:00:35
+openshift-oauth-apiserver          Warning  ProbeError                    2025-11-17 23:00:35
+----
 
-https://access.redhat.com/solutions/7088455
-************************************************
+[#customermemory]
+== Customer Namespace Memory Usage
 
-************************************************
-A JIRA search for `text ~ "Service has Restart= setting other than no, which isn't allowed for Type=oneshot services."` yields the `OCPBUGS` issue also found in the above KCS.
+The *--customer_memory* option returns the memory usage of each *Customer Namespace* based on the metric *container_memory_usage_bytes* which is collected by the *Insights Operator*.
 
-https://issues.redhat.com/browse/OCPBUGS-38012
-************************************************
-====
+.Viewing Cluster Memory Usage
+[.wrap,console,role=execute]
+----
+ocp_insights.py --customer_memory --file ./Cluster_2/insights.tar.gz | grep -m1 'Customer Namespace Memory Usage' -A73
+----
 
-You have now taken a general problem, traced it through a logical path and found a known issue related to a regression in their new OpenShift version in the span of approximately 15 mins working directly with the customer.
+[source,bash]
+----
+Customer Namespace Memory Usage:
 
-[IMPORTANT]
-====
-If you do not find a known issue, this is a great spot to write a `collaboration note` and reach out to the `SBR` for support. +
+NAMESPACE                   MEMORY
+app-dev                     3.82 GB
+app-test                    4.55 GB
+app-uat                     2.67 GB
+apps-dev                    11.40 GB
+apps-test                   12.68 GB
+apps-uat                    13.92 GB
+aseventas-uat               97.91 MB
+asociados-test              635.70 MB
+assistants-dev              338.67 MB
+assistants-test             290.35 MB
+assistants-uat              321.08 MB
+cicd                        7.17 GB
+cloudintegration-test       359.88 MB
+cloudintegration-uat        542.36 MB
+community-dev               3.74 GB
+community-test              3.61 GB
+community-uat               2.40 GB
+concepts-dev                514.27 MB
+concepts-test               503.07 MB
+dev-uat                     0.00 MB
+empresas-test               611.77 MB
+groups-dev                  601.91 MB
+groups-test                 591.89 MB
+kafka-dev                   2.63 GB
+kafka-test                  7.49 GB
+kafka-uat                   14.17 GB
+liquid-test                 691.91 MB
+liquid-uat                  604.99 MB
+mediflex-test               2.34 GB
+mediflex-uat                315.70 MB
+minio-operator              903.01 MB
+nexus                       2.28 GB
+nfs-provisioner             38.49 MB
+notification-observability  292.96 MB
+poc                         3.08 GB
+pos-system-dev              17.33 MB
+pos-system-test             248.90 MB
+prefab-dev                  626.19 MB
+prefab-test                 647.61 MB
+presto-test                 672.07 MB
+presto-uat                  703.39 MB
+providers-test              2.95 GB
+providers-uat               3.57 GB
+revproxy-test               578.97 MB
+revproxy-uat                248.02 MB
+rhdh-operator               1.00 GB
+rhpam-73                    2.85 GB
+sandbox                     569.27 MB
+sigo-dev                    7.29 GB
+sigo-test                   8.38 GB
+sigo-uat                    7.86 GB
+sso                         3.42 GB
+sso-lab                     1.82 GB
+testafip-test               660.54 MB
+testafip-uat                882.96 MB
+testcomisiones-test         355.80 MB
+testmobile-test             1.49 GB
+testmobile-uat              1.30 GB
+testproviders-test          4.80 GB
+testweb-test                1.55 GB
+testweb-uat                 1.18 GB
+threescale                  7.36 GB
+threescale-apicast-test     75.05 MB
+userdevops-test             6.01 GB
+users-test                  264.38 MB
+users-uat                   308.11 MB
+valor-dev                   315.38 MB
+valor-test                  335.54 MB
+zabbix                      224.45 MB
 
-If you strongly feel it is a bug and you have enough information, you can also decide to raise an `OCPBUGS` JIRA
-====
+Total Customer Namespace Memory Usage: 176.41 GB
+----
+
+[#etcd_metrics]
+== etcd Metrics
+Along with the customer namespace metrics, we also collect several etcd metrics including *etcd_server_slow_apply_total* and *etcd_server_slow_read_indexes_total*.
+
+These two metrics are a great indicator of performance issues with the underlying disk that supports etcd. Tracking these over multiple Insights Archives is a good way to determine if the cluster is suffering from etcd performance problems.
+
+The *ocp_insight.py* script currently returns the *etcd_server_slow_apply_total* which indicates how many *Took Too Long* messages have occurred since the pod's last restart.
+
+.Viewing etcd metrics
+[.wrap,console,role=execute]
+----
+ocp_insights.py --etcd_metrics --file ./Cluster_4/insights.tar.gz
+----
+
+[source,bash]
+----
+etcd-ocpmstr1.openshift.example.com,Mon Dec 22 12:59:37 PM UTC 2025,7
+etcd-ocpmstr2.openshift.example.com,Mon Dec 22 12:59:37 PM UTC 2025,1568
+etcd-ocpmstr3.openshift.example.com,Mon Dec 22 12:59:37 PM UTC 2025,181506
+----
+
+[#alloutput]
+== Additional Output
+
+Looking at the full *--file* output, we can review additional information such as:
+[.wrap,console,role=execute]
+----
+ocp_insights.py --file ./Cluster_4/insights.tar.gz
+----
+
+=== Install Plans
+
+The *Insights Operator* captures all *Install Plans* on the cluster which is extremely helpful to see current and previous installed operators. We return *CSV* and *Namespace*.
+
+.Install Plans
+[source,bash]
+----
+...
+Install Plans:
+
+CSV                                              NAMESPACE
+cephcsi-operator.v4.19.5-rhodf                   openshift-storage
+cephcsi-operator.v4.19.7-rhodf                   openshift-storage
+kubernetes-nmstate-operator.4.19.0-202510081435  openshift-nmstate
+kubernetes-nmstate-operator.4.19.0-202510142112  openshift-nmstate
+kubernetes-nmstate-operator.4.19.0-202510291015  openshift-nmstate
+kubernetes-nmstate-operator.4.19.0-202511111644  openshift-nmstate
+kubernetes-nmstate-operator.4.19.0-202511260712  openshift-nmstate
+kubevirt-hyperconverged-operator.v4.19.1         openshift-cnv
+kubevirt-hyperconverged-operator.v4.19.12        openshift-cnv
+kubevirt-hyperconverged-operator.v4.19.15        openshift-cnv
+kubevirt-hyperconverged-operator.v4.19.6         openshift-cnv
+local-storage-operator.v4.19.0-202510071855      openshift-local-storage
+local-storage-operator.v4.19.0-202510142112      openshift-local-storage
+local-storage-operator.v4.19.0-202510291015      openshift-local-storage
+local-storage-operator.v4.19.0-202511102034      openshift-local-storage
+local-storage-operator.v4.19.0-202511260712      openshift-local-storage
+mcg-operator.v4.19.6-rhodf                       openshift-storage
+recipe.v4.19.8-rhodf                             openshift-storage
+rook-ceph-operator.v4.19.4-rhodf                 openshift-storage
+sriov-network-operator.v4.19.0-202510060211      openshift-sriov-network-operator
+sriov-network-operator.v4.19.0-202510142112      openshift-sriov-network-operator
+sriov-network-operator.v4.19.0-202510211212      openshift-sriov-network-operator
+sriov-network-operator.v4.19.0-202511102034      openshift-sriov-network-operator
+sriov-network-operator.v4.19.0-202511260712      openshift-sriov-network-operator
+...
+----
+
+=== OLM Operators
+
+The *Insights Operator* captures all *OLM Operators* on the cluster which is extremely helpful to see current and previous installed operators. We return *Name*, *Display Name*, *Version*, and *Namespace* when applicable.
+
+.Installed OLM Operators
+[source,bash]
+----
+...
+Installed OLM Operators:
+
+NAME                         DISPLAY NAME                      VERSION               NAMESPACE
+axyom                                                                                5gc
+axyom                                                                                openshift-operators
+casa-redis-operator          Casa Redis Operator               v0.2.33               5gc
+casa-redis-operator                                                                  openshift-operators
+cephcsi-operator             CephCSI operator                  v4.19.8-rhodf         openshift-storage
+kubernetes-nmstate-operator  Kubernetes NMState Operator       4.19.0-202511260712   openshift-nmstate
+kubevirt-hyperconverged      OpenShift Virtualization          v4.19.15              openshift-cnv
+local-storage-operator       Local Storage                     v4.19.0-202511260712  openshift-local-storage
+mcg-operator                 NooBaa Operator                   v4.19.8-rhodf         openshift-storage
+ocs-client-operator          OpenShift Data Foundation Client  v4.19.8-rhodf         openshift-storage
+ocs-operator                 OpenShift Container Storage       v4.19.8-rhodf         openshift-storage
+odf-csi-addons-operator      CSI Addons                        v4.19.8-rhodf         openshift-storage
+odf-dependencies             Data Foundation Dependencies      v4.19.8-rhodf         openshift-storage
+odf-operator                 OpenShift Data Foundation         v4.19.8-rhodf         openshift-storage
+odf-prometheus-operator      Prometheus Operator               v4.19.8-rhodf         openshift-storage
+recipe                       Recipe                            v4.19.8-rhodf         openshift-storage
+rook-ceph-operator           Rook-Ceph                         v4.19.8-rhodf         openshift-storage
+sgwc-operator                SGWC Operator                     v0.6.5                5gc
+sgwc-operator                                                                        openshift-operators
+sriov-network-operator       SR-IOV Network Operator           v4.19.0-202511260712  openshift-sriov-network-operator
+upf-operator                 UPF Operator                      v1.9.42               5gc
+upf-operator                                                                         openshift-operators
+...
+----
+
+=== MachineConfigPools and MachineSets
+
+The *Insights Operator* also collects *MachineConfigPool* and *MachineConfigSet* information and returns them when applicable.
+
+.MachineConfigPool and MachineSets
+[source,bash]
+----
+...
+MachineConfigPools:
+
+NAME    CONFIG                                            PAUSED  UPDATED  UPDATING  DEGRADED  MACHINECOUNT  READYMACHINECOUNT  UPDATEDMACHINECOUNT  DEGRADEDMACHINECOUNT
+master  rendered-master-8831ba6d556d1c6a582116beaa537dbb  False   True     False     False     3             3                  3                    0
+worker  rendered-worker-b33efe42325e084f9dcef59f47b93fc9  False   True     False     False     5             5                  5                    0
+
+MachineSets:
+
+NAME                    DESIRED  CURRENT  READY  AVAILABLE
+prodshift-2nvq7-dmz     2        2        2      2
+prodshift-2nvq7-worker  3        3        3      3
+...
+----
+
+=== Storage Classes
+
+For customers using persistent storage via OpenShift Data Foundations or through a 3rd party like Portworx, Infinidat or VMware, we collect storage class information which is helpful to determine what storage is being used by the cluster.
+
+.Storage Classes
+[source,bash]
+----
+...
+StorageClasses:
+
+NAME             PROVISIONER                                                    RECLAIM POLICY  BINDING MODE  VOLUME EXPANSION
+5gc-nfs-storage  cluster.local/nfs-provisioner-nfs-subdir-external-provisioner  Delete          Immediate     True
+...
+----
+
+=== Cluster Memory Usage
+Just like with the *Customer Memory Usage* option, the *Insights Operator* also collects the memory usage of the cluster namespaces. This is a great way to see if there has been a large growth in memory usage when comparing multiple must-gathers and to get an idea of what the memory usage is compared to the size of the cluster.
+
+.Cluster Memory Usage
+[source,bash]
+----
+...
+Cluster Namespace Memory Usage:
+
+NAMESPACE                                         MEMORY
+openshift-apiserver                               1.21 GB
+openshift-apiserver-operator                      237.52 MB
+openshift-authentication                          204.72 MB
+openshift-authentication-operator                 192.42 MB
+openshift-catalogd                                400.57 MB
+openshift-cloud-controller-manager-operator       186.32 MB
+openshift-cloud-credential-operator               125.80 MB
+openshift-cluster-machine-approver                114.22 MB
+openshift-cluster-node-tuning-operator            1.10 GB
+openshift-cluster-olm-operator                    92.02 MB
+openshift-cluster-samples-operator                75.02 MB
+openshift-cluster-storage-operator                232.67 MB
+openshift-cluster-version                         116.95 MB
+openshift-cnv                                     2.99 GB
+openshift-config-operator                         76.99 MB
+...
+openshift-route-controller-manager                236.91 MB
+openshift-service-ca                              185.80 MB
+openshift-service-ca-operator                     80.82 MB
+openshift-sriov-network-operator                  660.84 MB
+openshift-storage                                 2.09 GB
+
+Total Cluster Namespace Memory Usage: 72.78 GB
+...
+----
+
+=== Restarting Containers
+The *Insights Operator* collects information on container restarts which is extremely useful when trying to understand problems in the cluster. We return *Namespace*, *Pod Name*, *Container Name*, *Restart Count*, and the last *Restart Time*.
+
+.Restarting Containers
+[source,bash]
+----
+...
+Containers with more than 3 restarts:
+
+NAMESPACE                                    POD NAME                                                         CONTAINER NAME                               RESTARTS  RESTART TIME
+openshift-apiserver                          apiserver-75d755b989-qplnj                                       openshift-apiserver                          35        2025-12-08 18:32:39
+openshift-apiserver-operator                 openshift-apiserver-operator-c6fcd76c-w9dhr                      openshift-apiserver-operator                 23        2025-12-08 17:08:43
+openshift-authentication                     oauth-openshift-5f85d8547d-j5pgl                                 oauth-openshift                              14        2025-12-08 16:46:27
+openshift-authentication                     oauth-openshift-5f85d8547d-j9vhg                                 oauth-openshift                              8         2025-12-08 18:33:11
+openshift-authentication-operator            authentication-operator-55c75748d8-hrmjj                         authentication-operator                      28        2025-12-08 17:08:57
+openshift-catalogd                           catalogd-controller-manager-644c7b6647-jwbvm                     manager                                      37        2025-12-08 18:35:47
+openshift-cloud-controller-manager-operator  cluster-cloud-controller-manager-operator-7594f66d79-kp5wk       cluster-cloud-controller-manager             12        2025-12-08 16:39:36
+openshift-cloud-controller-manager-operator  cluster-cloud-controller-manager-operator-7594f66d79-kp5wk       config-sync-controllers                      12        2025-12-08 16:39:08
+openshift-cluster-machine-approver           machine-approver-66dd4cccf8-6h2cq                                machine-approver-controller                  28        2025-12-08 18:35:36
+openshift-cluster-version                    cluster-version-operator-76d4d9c9cb-2jjg9                        cluster-version-operator                     8         2025-12-08 18:32:45
+openshift-cnv                                aaq-operator-69dbd4dbcc-f8kht                                    aaq-operator                                 113       2025-12-09 02:16:23
+openshift-cnv                                cdi-deployment-8d44554f7-dzhmt                                   cdi-deployment                               120       2025-12-09 04:21:18
+openshift-cnv                                cdi-operator-655b595b9d-gm89z                                    cdi-operator                                 120       2025-12-09 04:16:16
+openshift-cnv                                hco-operator-67d948fc78-l7ff6                                    hyperconverged-cluster-operator              126       2025-12-09 04:21:30
+openshift-cnv                                hco-webhook-8546b78db4-nh89x                                     hyperconverged-cluster-webhook               140       2025-12-09 04:21:19
+openshift-cnv                                hostpath-provisioner-operator-98d45dd45-v9xzw                    hostpath-provisioner-operator                36        2025-12-09 02:16:22
+openshift-cnv                                kubevirt-ipam-controller-manager-6998cd6677-zhmrd                manager                                      116       2025-12-09 04:16:24
+...
+----
+
+=== Alerts
+The *Insights Operator* collects all alerts that are firing on the cluster. We return *Alert Name*, *State*, and *Start Time*.
+
+.Alerts
+[source,bash]
+----
+...
+ALERT NAME                          STATE   START TIME
+InsightsRecommendationActive        ACTIVE  2025-12-08 20:31:14.889
+CDINoDefaultStorageClass            ACTIVE  2025-12-08 20:22:13.091
+KubeDaemonSetRolloutStuck           ACTIVE  2025-12-08 12:37:32.089
+KubeJobFailed                       ACTIVE  2025-12-08 12:37:32.089
+AlertmanagerReceiversNotConfigured  ACTIVE  2025-12-08 12:37:25.872
+UpdateAvailable                     ACTIVE  2025-12-08 18:35:39.959
+KubeJobFailed                       ACTIVE  2025-12-08 12:37:32.089
+ClusterOperatorDegraded             ACTIVE  2025-12-08 19:05:31.735
+CDIStorageProfilesIncomplete        ACTIVE  2025-12-09 02:22:13.091
+KubeJobFailed                       ACTIVE  2025-12-08 12:37:32.089
+ClusterOperatorDegraded             ACTIVE  2025-12-08 20:55:01.735
+KubeJobFailed                       ACTIVE  2025-12-08 12:37:32.089
+...
+----
+
+=== PodNetworkConnectivityChecks
+The *Insights Operator* also collects *PodNetworkConnectivityChecks* which is a service that runs on a *Compute* node in the cluster and then connects to listener pods on each node of the cluster. It checks for various services and it is helpful to determine if nodes or services become unreachable.
+
+
+.PodNetworkConnectivityChecks
+[source,bash]
+----
+...
+PodNetworkConnectivityChecks:
+
+ERROR                                   TIMESTAMP
+kubernetes-apiserver-endpoint-ocpmstr3  2025-12-08 18:27:40Z
+kubernetes-apiserver-service-cluster    2025-12-08 16:36:38Z
+kubernetes-apiserver-service-cluster    2025-12-08 18:30:38Z
+kubernetes-default-service-cluster-0    2025-12-08 17:10:38Z
+kubernetes-default-service-cluster-0    2025-12-08 18:30:38Z
+openshift-apiserver-endpoint-ocpmstr3   2025-12-08 18:32:29Z
+openshift-apiserver-service-cluster     2025-12-08 16:40:38Z
+...
+----
+
+=== Conditional Update Risks
+Red Hat provides *Conditional Update Risks* to customers so that they are aware of any potential risk of a failed upgrade or an issue post upgrade.
+
+.Conditional Update Risks
+[source,bash]
+----
+...
+Conditional Update Risks:
+
+RISK                                         REFERENCE                                         AFFECTED_VERSIONS
+ConsoleCrashOnMissingPlugin                  https://issues.redhat.com/browse/CONSOLE-4762     4.19.10, 4.19.11, 4.19.12, 4.19.13, 4.19.7, 4.19.9
+HyperShiftClusterVersionOperatorMetrics      https://issues.redhat.com/browse/OTA-1705         4.19.10, 4.19.11, 4.19.12, 4.19.13, 4.19.14, 4.19.15, 4.19.16, 4.19.9
+HyperShiftProxyScheme                        https://issues.redhat.com/browse/CNTRLPLANE-1407  4.19.10, 4.19.11, 4.19.12, 4.19.13, 4.19.4, 4.19.5, 4.19.6, 4.19.7, 4.19.9
+MachineConfigNodesV1AlphaControlPlaneLabels  https://issues.redhat.com/browse/MCO-1890         4.19.12, 4.19.13
+NMStateServiceFailure                        https://issues.redhat.com/browse/CORENET-6419     4.19.10, 4.19.11, 4.19.12, 4.19.13, 4.19.9
+NetworkManagerOVNBridgeMapping               https://issues.redhat.com/browse/CORENET-6483     4.19.13, 4.19.14, 4.19.15, 4.19.16, 4.19.17, 4.19.18
+OSUpdateFailureDueToImagePullPolicy          https://issues.redhat.com/browse/MCO-1896         4.19.12, 4.19.13, 4.19.14, 4.19.15
+RuncShareProcessNamespace                    https://issues.redhat.com/browse/RUN-3748         4.19.19
+SCOSBootImage                                https://issues.redhat.com/browse/COS-3765         4.19.18
+...
+----
+
+[#labs]
+== Lab Scenarios
+
+=== Scenario 1
+The Customer reported issues with the cluster and stated that they have Cluster Operators that are failing and issues with Container Networking. Review the output of the script and look at the Cluster Operators to determine which operators are having issues, then review the restarting pods to see which networking related pod is having issues and last restarted on 2025-11-25, and then check the alerts and look for OVN related alerts.
+
+To dig deeper, the matching Must-Gather is located in *~/Module4/Cluster_1*
+
+.Scenario 1
+[.wrap,console,role=execute]
+----
+ocp_insights.py --file ./Cluster_1/insights.tar.gz
+----
+
+[.wrap,console,role=execute]
+----
+ocp_insights.py --file ./Cluster_1/insights.tar.gz --alerts | jq -r . | less
+----
+
+=== Scenario 2
+The customer is having issues logging into the Cluster. They are currently falling back on the kubeadmin account. Review the output of the script to identify potential issues and potential resolutions.
+
+.Scenario 2
+[.wrap,console,role=execute]
+----
+ocp_insights.py --file ./Cluster_2/insights.tar.gz
+----
+
+=== Scenario 3
+The customer reports the cluster is very unstable, multiple cluster operators are down, and they need help immediately. Review the control-plane nodes and take note the Creation Dates, review the numerous errors in the cluster operators and pay specific attention to the reasons, look at the failing pods, and the namespace events, and finally review the etcd_metrics and see if you can spot a major issue.
+
+.Scenario 3
+[.wrap,console,role=execute]
+----
+ocp_insights.py --file ./Cluster_3/insights.tar.gz --node_info
+----
+
+[.wrap,console,role=execute]
+----
+ocp_insights.py --file ./Cluster_3/insights.tar.gz --cluster_operators
+----
+
+[.wrap,console,role=execute]
+----
+ocp_insights.py --file ./Cluster_3/insights.tar.gz --etcd_metrics
+----

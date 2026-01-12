@@ -1,246 +1,410 @@
-= Using OpenShift Insights to Proactively Analyze a Cluster
+= What is overloading my API?
 :prewrap!:
 
-OpenShift Insights is a free tool that runs on your OpenShift cluster that collects a specific data set every 2 hours, anonymizes it, and then sends it to Red Hat to be reviewed. The archives are stored on `SupportShell` allowing Support Engineers and Technical Account Managers to review that data.
+A customer reported an issue where the OpenShift API was down and *etcd*, *kube-apiserver* and other control plane pods were in a CrashLoopBackoff with extremely high memory usage.
 
-In this module we will be reviewing how to look at a script that parses an `OpenShift Insights` archive to allow you to proactively analyze a cluster.
+.The customer provided the following information:
+************************************************
+The hardware of our 3 control plane nodes has reached end of life and we will be replacing them with new hardware.
 
-You can find more details on OpenShift Insights and the entire remove health monitoring package in our documentation: link:https://docs.openshift.com/container-platform/4.17/support/remote_health_monitoring/about-remote-health-monitoring.html[About remote health monitoring]
+OpenShift 4.16.36
 
-You can find details on what OpenShift Insights collects here: link:https://docs.openshift.com/container-platform/4.17/support/remote_health_monitoring/showing-data-collected-by-remote-health-monitoring.html[Showing data collected by remote health monitoring]
+I removed the first old master node and the API became inaccessible. I believe our cluster is having issues running with just two masters.
+************************************************
 
-You can also review the source code to more information on what is collected here: link:https://github.com/openshift/insights-operator/blob/master/pkg/gatherers/clusterconfig/gather_most_recent_metrics.go[GitHub: Insights Operator - gather_most_recent_metrics.go]
+[#theapi]
+== What is hitting my API?
 
-[#gettingstarted]
-== The ocp_insights.sh script
-With this script we will be able to parse the insights archive, review customer namespace memory usage, look for namespaces with overlapping UIDs, reivew storage classes, and look at etcd metrics.
+How do we check who, what and how often something is hitting the API of an OpenShift cluster?
 
-.Understanding ocp_insights
-[source,bash]
+In this lab we are going to explore the usage of the *OpenShift Cluster Debug Tools*, specifically *kubectl-dev_tool* and the *kubectl-dev_tool audit* subcommand.
+
+https://github.com/openshift/cluster-debug-tools/
+
+In addition to the standard must-gather, there are a number of additional variants for collecting data for special use cases.
+
+For this issue, we asked the customer to collect the audit logs from their cluster so we can analyze every request going to the API.
+
+[TIP]
+=====
+You can use the following command to collect an *audit log* *must-gather*:
+
+*oc adm must-gather -- /usr/bin/gather_audit_logs*
+
+This will produce a *must-gather* style directory that can be zipped and uploaded to a support case.
+
+If the API is not available, you can collect the audit logs manually under */var/log/* using *ssh* and *scp* to the node.
+
+*/var/log/kube-apiserver* and the other directories, if necessary, such as *etcd*, *oauth-apiserver*, *openshift-apiserver* and *oauth-server*.
+=====
+
+[#explore]
+== Explore the *kubectl-dev_tool audit* command
+
+Let's take a look at the *kubectl-dev_tool audit* subcommand by running it with the *-h* flag to look at the help screen.
+
+On this screen, you will find 5 examples to give you some understanding of how to use the tool.
+
+[TIP]
+====
+When using the *-f* flag, you can pass a single file, as in the example, or the entire directory.
+
+*-f 'audit_logs/kube-apiserver'*
+====
+
+[#firstrun]
+== Run a command
+
+Let's run a command against the *kube-apiserver* and see what kind of information we get back.
+
+[.wrap,console,role=execute]
 ----
-cd ~/Module5/
-----
-
-[source,bash]
-----
-ocp_insights.sh --help
-
-USAGE: ocp_insights_file.sh
-
-Displays information obtained from the latest Insights data for the cluster ID provided.
-
-Options:
-    --all                       Lists all of the following options
-        --customer_memory       Lists memory usage for non-OpenShift Cluster Namespaces
-        --uid                   Lists Namespaces with overlapping UIDs
-        --storage_classes       Lists Storage Class information
-    --file                      Run the script against a specific insights file
-                                    E.g.: ocp_insights_file.sh --file ~/insights_archive.tar.gz
-    --etcd_metrics              Returns metrics from Insights Metrics Data
-    -h, --help                  Shows this help message.
-----
-
-[#whatisoutput]
-== What is in the output?
-. This script was written with the intention to parse Insights Archives to display the data the same way it is output by OpenShift's CLI.
-
-* We include the following information:
-** ClusterVersion
-** Channel
-** Previously Installed Versions
-** Platform
-*** VMware, AWS, Nutanix, IBMCloud, etc
-** NetworkType
-** Proxy Configuration
-** Ingress and API IP Addresses
-** etcd Encryption
-** Audit Profile
-** Node Information
-*** Name, State, Role, Created Date, Version, OS, CPU, and Memory
-** Cluster Operator status with the same output as `oc get clusteroperators`
-** Installed Operators
-** Installed OLM Operators
-*** Display Name, Version, and Namespace
-** MachineConfigPools
-** MachineSets
-** Failing Pods
-** Alerts
-** Namespace Events
-** PodNetworkConnectivityChecks
-
-[source,bash]
-----
-ocp_insights.sh --file module5-insights-data
-
-Cluster Version: 4.14.27
-Channel: eus-4.14
-Previous Version(s): 4.14.27, 4.14.18, 4.13.30, 4.12.36, 4.12.22, 4.12.13, 4.11.33, 4.11.20, 4.11.17, 4.11.12, 4.11.9
-
-Platform: VSphere
-Install Type: IPI
-NetworkType: OpenShiftSDN
-Proxy Configured:
-  HTTP: false
-  HTTPS: false
-apiServerInternalIP: 10.0.0.2
-ingressIP: 10.0.0.1
-
-etcd Encryption: None
-Audit Profile: Default
-
-etc...
+cd ~/Module5/module5-must-gather-audit-log/quay-io-openshift-release-dev-ocp-v4-0-art-dev-sha256-c413593a46a302b8fab6ffa3f2f993b0110c2c84ced3dd399cedb4c66c0c99f7/
 ----
 
-[#customermemory]
-== Customer Namespace Memory Usage
-. The Insights Operator, when installed, collects data about the cluster every two hours. One piece of that collected data is `container_memory_usage_bytes` which can then be converted to see total MB/GB usage of a namespace.
+Depending on the amount of data and the complexity of the search, it can take some time to process.
 
-.Viewing Cluster Memory Usage
-[source,bash]
+Using the example from the help page, we can run a command like this:
+
+[.wrap,console,role=execute]
 ----
-$ ocp_insights.sh --file module5-insights-data --customer_memory
-
-...
-Customer Namespace Memory Usage.
-
-NAMESPACE         MEMORY
-aap               2.7282G
-web-app           45.6647G
-falcon-operator   12.5485G
-frank-enterprise  14.8893G
-frank-monitoring  186.4453M
-frank-quay        21.7653G
-frank-test        109.0507M
-duck              22.3663G
-portworx          1.7372G
-
-Total Customer Namespace Memory Usage: 121.9884G
-...
+kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --verb=get --resource='*.*' --resource='-subjectaccessreviews.*' --resource='-tokenreviews.*' | more
 ----
 
-[#etcd_metrics]
-== etcd Metrics
-. Along with the customer namespace metrics, we also collect several etcd metrics including `etcd_server_slow_apply_total` and `etcd_server_slow_read_indexes_total`.
-
-. These two metrics are a great indicator of performance issues with the underlying disk that supports etcd. Tracking these over multiple Insights Archives is a good way to determine if the cluster is suffering from etcd performance problems.
-
-.Looking at etcd metrics
-[source,bash]
-----
-ocp_insights.sh --file module5-insights-data --etcd_metrics
-
-etcd server slow apply total
-
-etcd-ocp4-2nvq7-master-0,3548
-etcd-ocp4-2nvq7-master-2,4488
-etcd-ocp4-2nvq7-master-1,4223
-
-etcd server slow read indexex total
-
-etcd-ocp4-2nvq7-master-0,21
-etcd-ocp4-2nvq7-master-2,24
-etcd-ocp4-2nvq7-master-1,22
-----
-
-[#storageclasses]
-== Storage Classes
-. For customer using persistent storage via OpenShift Data Foundations or through a 3rd party like Portworx, Infinidat or VMware, we collect storage class information which is helpful to determine what storage is being used by the cluster.
-
-.Storage Classes
-[source,bash]
-----
-ocp_insights.sh --file module5-insights-data --storage_classes
-...
-StorageClass Information.
-
-NAME                                PROVISIONER                    RECLAIM POLICY  BINDING MODE          VOLUME EXPANSION
-px-csi-db-cloud-snapshot-encrypted  pxd.portworx.com               Delete          Immediate             True
-px-csi-db-cloud-snapshot            pxd.portworx.com               Delete          Immediate             True
-px-csi-db-encrypted                 pxd.portworx.com               Delete          Immediate             True
-px-csi-db                           pxd.portworx.com               Delete          Immediate             True
-px-csi-db-local-snapshot-encrypted  pxd.portworx.com               Delete          Immediate             True
-px-csi-db-local-snapshot            pxd.portworx.com               Delete          Immediate             True
-px-csi-replicated-encrypted         pxd.portworx.com               Delete          Immediate             True
-px-csi-replicated                   pxd.portworx.com               Delete          Immediate             True
-px-db-cloud-snapshot-encrypted      kubernetes.io/portworx-volume  Delete          Immediate             True
-px-db-cloud-snapshot                kubernetes.io/portworx-volume  Delete          Immediate             True
-px-db-encrypted                     kubernetes.io/portworx-volume  Delete          Immediate             True
-px-db                               kubernetes.io/portworx-volume  Delete          Immediate             True
-px-db-local-snapshot-encrypted      kubernetes.io/portworx-volume  Delete          Immediate             True
-px-db-local-snapshot                kubernetes.io/portworx-volume  Delete          Immediate             True
-px-replicated-encrypted             kubernetes.io/portworx-volume  Delete          Immediate             True
-px-replicated                       kubernetes.io/portworx-volume  Delete          Immediate             True
-thin-csi                            csi.vsphere.vmware.com         Delete          WaitForFirstConsumer  True
-thin                                kubernetes.io/vsphere-volume   Delete          Immediate             False
-...
-----
-
-Beyond that, there is a ton of other other useful information about the cluster. The `--all` flag will show you:
+In this case, we are looking at individual *GET* requests, how long they took, what they accessed and who made the request.
 
 [source,bash]
 ----
-ocp_insights.sh --file module5-insights-data --all
+23:03:59 [   GET][     1.095ms] [200] /livez                                  [system:anonymous]
+23:04:00 [   GET][       352µs] [200] /.well-known/oauth-authorization-server [system:anonymous]
+23:04:00 [   GET][       196µs] [200] /.well-known/oauth-authorization-server [system:anonymous]
 ----
 
-.All of the node information, including `coreos version`, `kubelet version` and the `cpu` and `memory` details of each server
+[NOTE]
+====
+The larger and busier the cluster, the shorter the audit log duration will be.
+
+If you have a requirement to maintain or potentially review the audit logs, you need to send them to an external logging source for retention.
+
+For this lab, each *kubectl-dev_tool* commands takes approximately 50 seconds to run.
+====
+
+[#theissue]
+== Checking for issues
+
+Now that we know a little bit about the *kubectl-dev_tool*, let's look at our *audit log must-gather* for potential issues.
+
+The first thing you want to do is narrow down and define a time range for the issue. Being as specific as possible will help ensure your results are accurate. As an example, 100,000 requests against a certain API over a 6 hour window may not be an issue. If those 100,000 requests actually occur during a 10 minute period of within those 6 hours of logs, when the issue occurs, it is likely worth looking into.
+
+Find the newest audit log timestamp looking at the newest *audit.log* file.
+[.wrap,console,role=execute]
+----
+tail -n 1 cluster-master-0[1-3].dmz-audit.log
+----
+
+Find the oldest audit log timestamp looking at the oldest *audit.log* file.
 [source,bash]
 ----
-NAME                          READY  ROLE    CREATED ON            VERSION           OS                                                            CPU  MEMORY
-prodshift-2nvq7-dmz-8qn4p     True   worker  2024-08-01T21:07:31Z  v1.27.13+048520e  Red Hat Enterprise Linux CoreOS 414.92.202405162017-0 (Plow)  16   63G
-prodshift-2nvq7-dmz-b2gvz     True   worker  2024-08-01T21:18:13Z  v1.27.13+048520e  Red Hat Enterprise Linux CoreOS 414.92.202405162017-0 (Plow)  16   63G
-prodshift-2nvq7-master-0      True   master  2022-11-17T16:30:11Z  v1.27.13+048520e  Red Hat Enterprise Linux CoreOS 414.92.202405162017-0 (Plow)  8    63G
-prodshift-2nvq7-master-1      True   master  2022-11-17T16:29:32Z  v1.27.13+048520e  Red Hat Enterprise Linux CoreOS 414.92.202405162017-0 (Plow)  8    63G
-prodshift-2nvq7-master-2      True   master  2022-11-17T16:29:53Z  v1.27.13+048520e  Red Hat Enterprise Linux CoreOS 414.92.202405162017-0 (Plow)  8    63G
-prodshift-2nvq7-worker-8fkc9  True   worker  2022-11-17T16:40:10Z  v1.27.13+048520e  Red Hat Enterprise Linux CoreOS 414.92.202405162017-0 (Plow)  16   63G
-prodshift-2nvq7-worker-xdwch  True   worker  2022-11-17T16:38:55Z  v1.27.13+048520e  Red Hat Enterprise Linux CoreOS 414.92.202405162017-0 (Plow)  16   63G
-prodshift-2nvq7-worker-zpwq6  True   worker  2022-11-17T16:39:38Z  v1.27.13+048520e  Red Hat Enterprise Linux CoreOS 414.92.202405162017-0 (Plow)  16   63G
+cluster-master-01.dmz-audit-2025-09-08T14-20-37.493.log
+cluster-master-02.dmz-audit-2025-09-08T14-46-08.059.log
+cluster-master-03.dmz-audit-2025-09-08T14-15-11.014.log
 ----
 
-.What operators are installed on the cluter:
+For our case, our timerange was: *2025-09-08T14:15:00Z to 2025-09-08T15:34:57Z*
+
+[TIP]
+====
+There is a helpful flag you can use *-o top* which will count, group and display the top 10 entries for your search.
+====
+
+Start by taking a high level view. You can be both broad and granular with audit logs, but unless you know exactly what you're looking for, it's best to cast a wide net.
+
+Look at the top usage for the common *--by=* groups like *resource* and *user*. We can combine that using *--after* and *--before*, to narrow the results to focus in on our timerange.
+
+
+[.wrap,console,role=execute]
+----
+kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --by=resource -otop --after 2025-09-08T14:15:00Z --before 2025-09-08T15:34:57Z
+----
+
+The first thing you will see is a log outlining the *count* (number of records), followed by a time range and duration for the period the audit logs cover.
+
 [source,bash]
 ----
-Installed Operators:
-
-datagrid-operator.v8.5.0
-datagrid-operator.v8.5.1
-grafana-operator.v5.12.0
-openshift-gitops-operator.v1.12.5
-quay-operator.v3.10.6
-
-Installed OLM Operators:
-
-DISPLAY NAME                            VERSION              NAME
-Ansible Automation Platform             v2.4.0-0.1692675723  ansible-automation-platform-operator.aap
-Data Grid                               v8.5.1               datagrid.openshift-operators
-CrowdStrike Falcon Platform - Operator  v0.6.2               falcon-operator-rhmp.falcon-operator
-Grafana Operator                        v5.12.0              grafana-operator.openshift-operators
-Red Hat OpenShift GitOps                v1.12.5              openshift-gitops-operator.openshift-operators
-Portworx Enterprise                     v24.1.1              portworx-certified.openshift-operators
-Red Hat Quay                            v3.9.8               quay-operator.openshift-operators
+count: 4714125, first: 2025-09-08T10:15:00-04:00, last: 2025-09-08T11:34:56-04:00, duration: 1h19m56.999222s
 ----
 
-.The status of the `MachineConfigPools` and `MachineSets`:
+After that, you will see the returned data set.
+
 [source,bash]
 ----
-MachineConfigPools:
-
-NAME    CONFIG                                            PAUSED  UPDATED  UPDATING  DEGRADED  MACHINECOUNT  READYMACHINECOUNT  UPDATEDMACHINECOUNT  DEGRADEDMACHINECOUNT
-master  rendered-master-8831ba6d556d1c6a582116beaa537dbb  False   True     False     False     3             3                  3                    0
-worker  rendered-worker-b33efe42325e084f9dcef59f47b93fc9  False   True     False     False     5             5                  5                    0
-
-MachineSets:
-
-NAME                    DESIRED  CURRENT  READY  AVAILABLE
-prodshift-2nvq7-dmz     2        2        2      2
-prodshift-2nvq7-worker  3        3        3      3
+487532x        v1/endpoints
+442694x        v1/configmaps
+384736x        authorization.k8s.io/v1/subjectaccessreviews
+362910x        v1/persistentvolumeclaims
+338418x        v1/persistentvolumes
+328024x        v1/secrets
+320234x        discovery.k8s.io/endpointslices
+279757x        v1/pods
+202521x        authentication.k8s.io/v1/selfsubjectreviews
+195895x        metrics.k8s.io/pods
 ----
 
-.And finally, any alert that is currently firing on the cluster:
+Similarly, you can run the same command, using *--by=user*.
+
+[.wrap,console,role=execute]
+----
+kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --by=user -otop --after 2025-09-08T14:15:00Z --before 2025-09-08T15:34:57Z
+----
+
 [source,bash]
 ----
-ALERT NAME                           STATE   START TIME
-ArgoCDSyncAlert                      ACTIVE  2024-08-12T18:52:43.454Z
-ArgoCDSyncAlert                      ACTIVE  2024-08-12T18:52:43.454Z
-UpdateAvailable                      ACTIVE  2024-08-13T14:57:25.650Z
-PrometheusOperatorRejectedResources  ACTIVE  2024-07-28T04:01:17.570Z
+506725x        system:serviceaccount:kube-system:horizontal-pod-autoscaler
+298083x        system:serviceaccount:kube-system:endpointslicemirroring-controller
+268994x        system:serviceaccount:openshift-apiserver:openshift-apiserver-sa
+184530x        system:serviceaccount:openshift-example-crunchy:pgo[postgrescluster-controller]
+158628x        system:serviceaccount:kyverno:kyverno-reports-controller
+105195x        system:serviceaccount:openshift-monitoring:metrics-server
+89860x         system:serviceaccount:d6af69-test:ha-postgres-crunchydb-instance
+87200x         system:serviceaccount:db4642-dev:pay-transparency-dev-crunchy-instance
+82254x         system:serviceaccount:e52f12-dev:pg-272ed005-crunchy-instance
+81997x         system:serviceaccount:d6af69-dev:ha-postgres-crunchydb-instance
 ----
+
+[#thedata]
+== Evaluate and dig deeper
+
+Based on the above data, there is nothing glaringly obvious that is wrong with the cluster, but we can see that the API received *4,714,125* requests over an *80* minute period. That translates to almost *1000* API requests per second.
+
+Let's dig a little deeper.
+
+[TIP]
+====
+When evaluating the data, always factor in things like the total number of requests, time period and the number of nodes.
+====
+
+Our top resources from the previous command were *endpoints*, *configmaps*, *subjectaccessreviews*, *persistentvolumeclaims*, *persistentvolumes* and *secrets*:
+
+[source,bash]
+----
+487532x        v1/endpoints
+442694x        v1/configmaps
+384736x        authorization.k8s.io/v1/subjectaccessreviews
+362910x        v1/persistentvolumeclaims
+338418x        v1/persistentvolumes
+328024x        v1/secrets
+----
+
+Our top users from the previous command were *horizontal-pod-autoscaler*, *endpointslicemirroring-controller*, *openshift-apiserver-sa*, *pgo[postgrescluster-controller]* and *kyverno-reports-controller*.
+
+[source,bash]
+----
+506725x        system:serviceaccount:kube-system:horizontal-pod-autoscaler
+298083x        system:serviceaccount:kube-system:endpointslicemirroring-controller
+268994x        system:serviceaccount:openshift-apiserver:openshift-apiserver-sa
+184530x        system:serviceaccount:openshift-example-crunchy:pgo[postgrescluster-controller]
+158628x        system:serviceaccount:kyverno:kyverno-reports-controller
+----
+
+Again, none of those stick out as glaring issues, but let's dig into the top resources. For this we can use the *--resource=* flag, in addition to *--by=* and *-o top* to down on a specific resource.
+
+[.wrap,console,role=execute]
+----
+kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --resource=endpoints -otop --by=user --after 2025-09-08T14:15:00Z --before 2025-09-08T15:34:57Z
+----
+
+We can see the *endpoint* activity is spread out, but you can also see the top consumers are *crunchy* / *postgres* instances from different namespaces.
+
+[source,bash]
+----
+count: 487532, first: 2025-09-08T10:15:00-04:00, last: 2025-09-08T11:34:56-04:00, duration: 1h19m56.967674s
+89645x         system:serviceaccount:d6af69-test:ha-postgres-crunchydb-instance
+87151x         system:serviceaccount:db4642-dev:pay-transparency-dev-crunchy-instance
+82088x         system:serviceaccount:e52f12-dev:pg-272ed005-crunchy-instance
+81963x         system:serviceaccount:d6af69-dev:ha-postgres-crunchydb-instance
+38591x         system:serviceaccount:c57ee7-dev:dev-crunchy-postgres-instance
+18316x         system:serviceaccount:kube-system:endpoint-controller
+4689x          system:serviceaccount:openshift-example-crunchy:pgo[postgrescluster-controller]
+1344x          system:serviceaccount:openshift-example-integration:strimzi-cluster-operator
+1309x          system:apiserver
+1148x          system:serviceaccount:openshift-monitoring:prometheus-k8s
+----
+
+[.wrap,console,role=execute]
+----
+kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --resource=configmaps --by=user -otop --after 2025-09-08T14:15:00Z --before 2025-09-08T15:34:57Z
+----
+
+We can see the *configmap* activity is spread out.
+
+[source,bash]
+----
+count: 442694, first: 2025-09-08T10:15:00-04:00, last: 2025-09-08T11:34:56-04:00, duration: 1h19m56.999222s
+40623x         system:serviceaccount:kyverno:kyverno-reports-controller
+25472x         system:serviceaccount:openshift-example-crunchy:pgo[postgrescluster-controller]
+6470x          system:node:cluster-app-109.dmz
+5870x          system:node:cluster-app-104.dmz
+5513x          system:node:cluster-app-40.dmz
+5453x          system:node:cluster-app-103.dmz
+5423x          system:node:cluster-app-101.dmz
+5407x          system:node:cluster-app-87.dmz
+5396x          system:node:cluster-app-108.dmz
+5389x          system:node:cluster-app-102.dmz
+----
+
+[NOTE]
+====
+The parsing of *subjectaccessreviews* is very slow and does not yield anything useful in this case, so feel free to skip it.
+
+[.wrap,console,role=execute]
+----
+kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --resource='subjectaccessreviews.*' -otop --by=user --after 2025-09-08T14:15:00Z --before 2025-09-08T15:34:57Z
+----
+====
+
+[.wrap,console,role=execute]
+----
+kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --resource='persistentvolumeclaims' -otop --by=user --after 2025-09-08T14:15:00Z --before 2025-09-08T15:34:57Z
+----
+
+We can see a high number of *persistentvolumeclaims* activity across all nodes in the cluster, as well as from *crunchy*.
+
+[source,bash]
+----
+count: 362910, first: 2025-09-08T10:15:00-04:00, last: 2025-09-08T11:34:56-04:00, duration: 1h19m56.992954s
+16115x         system:serviceaccount:openshift-example-crunchy:pgo[postgrescluster-controller]
+13138x         system:node:cluster-app-109.dmz
+11969x         system:node:cluster-app-104.dmz
+11681x         system:node:cluster-app-89.dmz
+11439x         system:node:cluster-app-87.dmz
+11247x         system:node:cluster-app-108.dmz
+10692x         system:node:cluster-app-94.dmz
+10191x         system:node:cluster-app-84.dmz
+10187x         system:node:cluster-app-92.dmz
+10028x         system:node:cluster-app-101.dmz
+----
+
+[.wrap,console,role=execute]
+----
+kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --resource='persistentvolumes' -otop --by=user --after 2025-09-08T14:15:00Z --before 2025-09-08T15:34:57Z
+----
+
+We can see a high number of *persistentvolumes* activity across all nodes in the cluster.
+
+[source,bash]
+----
+count: 338418, first: 2025-09-08T10:15:00-04:00, last: 2025-09-08T11:34:56-04:00, duration: 1h19m56.910381s
+13109x               system:node:cluster-app-109.dmz
+11952x               system:node:cluster-app-104.dmz
+11675x               system:node:cluster-app-89.dmz
+11429x               system:node:cluster-app-87.dmz
+11236x               system:node:cluster-app-108.dmz
+10677x               system:node:cluster-app-94.dmz
+10190x               system:node:cluster-app-84.dmz
+10185x               system:node:cluster-app-92.dmz
+10023x               system:node:cluster-app-101.dmz
+9551x                system:node:cluster-app-86.dmz
+----
+
+[.wrap,console,role=execute]
+----
+kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --resource='secrets' -otop --by=user --after 2025-09-08T14:15:00Z --before 2025-09-08T15:34:57Z
+----
+
+We can see the *secrets* activity is spread out.
+
+[source,bash]
+----
+count: 328024, first: 2025-09-08T10:15:00-04:00, last: 2025-09-08T11:34:56-04:00, duration: 1h19m56.89568s
+78016x         system:serviceaccount:openshift-infra:serviceaccount-pull-secrets-controller[openshift.io/image-registry-pull-secrets_legacy-token-secrets-controller]
+46030x         system:serviceaccount:openshift-example-crunchy:pgo[postgrescluster-controller]
+12091x         system:serviceaccount:openshift-authentication-operator:authentication-operator
+10523x         system:serviceaccount:openshift-apiserver-operator:openshift-apiserver-operator
+5428x          system:node:cluster-app-109.dmz
+5376x          system:serviceaccount:openshift-example-integration:strimzi-cluster-operator
+4701x          system:serviceaccount:openshift-example-crunchy:pgo
+4567x          system:serviceaccount:e69aae-test:postgresql-operator-manager
+4358x          system:node:cluster-app-104.dmz
+4350x          system:node:cluster-app-103.dmz
+----
+
+Evaluating the output, the most common theme across all of the data points has been activity from *crunchy* / *postgress*. If you refer back to the original *--by=user* output, there was no glaring single user, but 5 of the top 10 users driving API load were *crunchy* / *postgress* related. If we add them all up, a conservative estimate, without secondary and follow-on factors, is 621,383 of 4,714,125 requests, totalling 13.1% of API traffic.
+
+Given that *crunchy* / *postgress* are databases, we can also look into the high level of activity taking place against *PersistentVolumes* and *PersistentVolumeClaims*.
+
+Let's take a look at one of the users and see what they are doing. You can do this by passing in the *--user=* flag along with *--by=verb* and *-o top*.
+
+Let's try to answer the following:
+
+. *What is the user doing?* +
+. *What is the problem?* +
+
+[.wrap,console,role=execute]
+----
+kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --user='system:serviceaccount:d6af69-test:ha-postgres-crunchydb-instance' --by=verb -otop --after 2025-09-08T14:15:00Z --before 2025-09-08T15:34:57Z
+----
+
+What we see is interesting:
+
+. The majority of activity is from *PATCH* commands on endpoints
+. Requests are mostly successful with HTTP 200 errors
+
+[.wrap,console,role=execute]
+----
+kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --user='system:node:cluster-app-109.dmz' --by=verb -otop --after 2025-09-08T14:15:00Z --before 2025-09-08T15:34:57Z
+----
+
+What we see is:
+
+. The majority of activity is from *GET* commands on *PersistentVolumes* and *PersistentVolumeClaims* across dozens of different *Namespaces*.
+
+[NOTE]
+====
+This command takes a long time to run
+
+[.wrap,console,role=execute]
+----
+kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --user='system:serviceaccount:openshift-example-crunchy:pgo*' --by=verb -otop --after 2025-09-08T14:15:00Z --before 2025-09-08T15:34:57Z
+----
+====
+
+What we see is:
+
+. The majority of activity is from *PATCH* and *LIST* commands across dozens of different namespaces
+
+Based on this information, we could make a few informed deductions.
+
+1. Even though the API pool members are marked as down in the F5, millions of requests are still making it API server.
+2. We see 13% of our API traffic coming from *crunchy* / *postgress* related pods.
+3. We see another 14.9% of our API traffic coming from *PersistentVolumes* and *PersistentVolumeClaims*.
+
+The conclusion was that *Crunchy Postgres Operator* was under significant stress due to the API flapping. This lead to an unexpected influx of traffic trying to *GET*, *LIST* and *UPDATE* its owned resources.
+
+With this information, we were able to have an informed discussion with the customer and they were able to take the data to the 3rd party vendor and get the issue addressed to avoid such an API storm in the future.
+
+*How did we recover the cluster?*
+
+With no way of shutting down workloads or disabling the *Operator*, we had to get creative to stabilize the *Control Plane*.
+
+We applied 2 *iptables* rules on all of the *worker* nodes in the cluster to drop traffic to port 6443 on both the *FORWARD* and *OUTPUT* chains.
+
+[source,bash]
+----
+iptables -I FORWARD -p tcp --dport 6443 -j DROP
+iptables -I OUTPUT -p tcp --dport 6443 -j DROP
+----
+
+This blocked both the *kubelet* and running *Pods* from sending traffic to the API and subsequently allowed for the API to stabalize and recover.
+
+Once the API was healthy, we removed the *iptables* rules in blocks of 5 nodes, allowing them to come back and workloads to fully recover.
+
+I hope you found this introduction to the *kubectl-dev_tool* useful and can leverage it the next time you have an issue!
+
+[TIP]
+====
+You don't need to have an overloaded API or a performance issue to take a look at the audit logs.
+
+The audit logs and *kubectl-dev_tool* are equally useful if you want to understand who or what did something in your cluster.
+
+Something or someone deleted your pod, secret, service or other object? That's in the audit logs! Use the *kubectl-dev_tool* to find out who did it and when!
+====

@@ -1,176 +1,316 @@
-= Reviewing Installed Operators
+= OVN-Kubernetes - Some of my pods can communicate and some can not between two namespaces
 :prewrap!:
 
-[#operators]
-To view all of the operators installed on a cluster, you can use the `omc get operators` command which will output all of the operators like we see in the following example. The default is show all operators but you can narrow them down by running specifying the namespace with the `-n` option.
+[#theissue]
+== Issues with pod communication between namespace
 
-.Viewing the installed operators
-[source,bash]
+I have 2 pods in my *frontend* namespace and 2 pods in my *backend* namespace but some of them have communication issue.
+
+The 2 backend pods, *sitea-backend-796cf44b87-wx565* and *siteb-backend-5b765679b5-6wkvx* can communicate with *siteb-frontend-66f9f55ddc-97jkg* but communication hangs going to *sitea-frontend-8798d9cdc-sq7dk*.
+
+[#debugdiffnspodtopod]
+== Debug the Traffic Flow
+
+To trace the path with *ovnkube-trace*, simply pass in the *-src-namespace*, *-src* pod name, *-dst-namespace* and *-dst* pod name:
+
+[TIP]
+=====
+[.wrap,bash]
 ----
-omc get operators
+./ovnkube-trace -tcp -src-namespace backend -src sitea-backend-796cf44b87-l7mhb -dst-namespace frontend -dst siteb-frontend-66f9f55ddc-9qcwr -loglevel=4
 
-NAME                                                              AGE
-ansible-automation-platform-operator.aap                          1y
-citrix-ingress-controller-operator.openshift-operators            1y
-cluster-kube-descheduler-operator.openshift-kube-descheduler-op   1y
-datagrid.openshift-operators                                      256d
-falcon-operator-rhmp.falcon-operator                              1y
-falcon-operator.falcon-operator                                   1y
-grafana-operator.openshift-operators                              1d
-openshift-gitops-operator.openshift-operators                     1y
-openshift-pipelines-operator-rh.openshift-operators               1y
-portworx-certified.openshift-operators                            1y
-quay-operator.openshift-operators                                 1y
+./ovnkube-trace -tcp -src-namespace backend -src sitea-backend-796cf44b87-l7mhb -dst-namespace frontend -dst sitea-frontend-8798d9cdc-77jj7 -loglevel=4
+----
+=====
+
+[#runtrace]
+=== Running the Trace
+
+From your execution environment, run the following *ovn-trace*.
+
+As you can see, the *ovn-trace* is far more complex than then *ovnkube-trace*:
+
+. *worker-5.ocpv.tamlab.rdu2.redhat.com* -> is the OVN datapath which is a logical router or switch associated to the workload
+. *inport* -> is the OVN port for instance we are tracing from
+. *eth.src* -> source pod mac address
+. *eth.dst* -> destination pod mac address
+. *ip4.src* -> source pod IP address
+. *ip4.dst* -> destination pod IP address
+. *tcp.dst* -> destination port
+. *tcp.src* -> source port
+
+[.wrap,console,role=execute]
+----
+ovn-trace --no-leader-only  --db unix:/var/run/ovn/ovnsb_db.sock worker-5.ocpv.tamlab.rdu2.redhat.com 'inport=="backend_sitea-backend-796cf44b87-l7mhb" && eth.src==0a:58:0a:81:06:0d && eth.dst==0a:58:0a:81:06:01 && ip4.src==10.129.6.13 && ip4.dst==10.129.6.17 && ip.ttl==64 && tcp.dst==80 && tcp.src==52888'
 ----
 
-[#csv]
-Next will will look at the CluserServiceVersion (CSV) which represents a particular version of a running operator on a cluster. It includes metadata such as name, description, version, repository link, labels, icon, etc. It declares owned/required CRDs, cluster requirements, and install strategy that tells the Operator Lifecycle Manager how to create required resources and set up the operator as a deployment.
+When the *ovn-trace* runs, you get a full accounting of how that packet would traverse the SDN. Because we don't need to analyze the whole thing, we're going to focus on the last *egress* section.
 
-In this example we will look at the CSVs installed in the `aap` namespace.
-
-.View the csv
-[source,bash]
+[source,console]
 ----
-omc get csv -n aap
+egress(dp="worker-5.ocpv.tamlab.rdu2.redhat.com", inport="stor-worker-5.ocpv.tamlab.rdu2.redhat.com", outport="frontend_siteb-frontend-66f9f55ddc-9qcwr")
+---------------------------------------------------------------------------------------------------------------------------------------------------------
+ 2. ls_out_pre_acl (northd.c:6095): ip, priority 100, uuid c1ee92b5
+    reg0[0] = 1;
+    next;
+ 3. ls_out_pre_lb (northd.c:6305): ip, priority 100, uuid 2f4aa83e
+    reg0[2] = 1;
+    next;
+ 4. ls_out_pre_stateful (northd.c:6336): reg0[2] == 1, priority 110, uuid bcf2d2d5
+    ct_lb_mark;
 
-NAME                                DISPLAY                                  VERSION              REPLACES                            PHASE
-aap-operator.v2.4.0-0.1692675723    Ansible Automation Platform              2.4.0+0.1692675723   aap-operator.v2.3.0-0.1692727374    Succeeded
-datagrid-operator.v8.5.1            Data Grid                                8.5.1                datagrid-operator.v8.5.0            Succeeded
-falcon-operator.v0.6.2              CrowdStrike Falcon Platform - Operator   0.6.2                                                    Succeeded
-grafana-operator.v5.12.0            Grafana Operator                         5.12.0               grafana-operator.v5.11.0            Succeeded
-openshift-gitops-operator.v1.12.5   Red Hat OpenShift GitOps                 1.12.5               openshift-gitops-operator.v1.12.4   Succeeded
-portworx-operator.v24.1.1           Portworx Enterprise                      24.1.1               portworx-operator.v24.1.0           Succeeded
-quay-operator.v3.9.8                Red Hat Quay                             3.9.8                quay-operator.v3.9.6                Succeeded
+ct_lb_mark /* default (use --ct to customize) */
+------------------------------------------------
+ 5. ls_out_acl_hint (northd.c:6437): !ct.new && ct.est && !ct.rpl && ct_mark.blocked == 0, priority 4, uuid cfae0de0
+    reg0[8] = 1;
+    reg0[10] = 1;
+    next;
+ 8. ls_out_acl_action (northd.c:7346): reg8[30..31] == 0, priority 500, uuid 9ba0e4eb
+    reg8[30..31] = 1;
+    next(6);
+ 8. ls_out_acl_action (northd.c:7346): reg8[30..31] == 1, priority 500, uuid a72c3c38
+    reg8[30..31] = 2;
+    next(6);
+ 6. ls_out_acl_eval (northd.c:7127): reg8[30..31] == 2 && reg0[8] == 1 && (ip4.src == {$a7965222081737101305} && outport == @a822482823149801400), priority 2001, uuid ad8d9913
+    reg8[16] = 1;
+    next;
+ 8. ls_out_acl_action (northd.c:7314): reg8[16] == 1, priority 1000, uuid b2d321e2
+    reg8[16] = 0;
+    reg8[17] = 0;
+    reg8[18] = 0;
+    reg8[30..31] = 0;
+    next;
+11. ls_out_check_port_sec (northd.c:5904): 1, priority 0, uuid a87e1d41
+    reg0[15] = check_out_port_sec();
+    next;
+12. ls_out_apply_port_sec (northd.c:5912): 1, priority 0, uuid 7e9dcb6d
+    output;
+    /* output to "frontend_siteb-frontend-66f9f55ddc-9qcwr", type "" */
 ----
 
-[#subscription]
-A Subscription represents an intention to install an operator. It is the CustomResource that relate an operator to a CatalogSource. Subscriptions describe which channel of an operator package to subscribe to, and whether to perform updates automatically or manually. If set to automatic, the Subscription ensures OLM will manage and upgrade the operator to ensure the latest version is always running in the cluster.
+What you should immediatly notice is that the trace was successful, as seen by the correct output to *frontend_siteb-frontend-66f9f55ddc-9qcwr*.
 
-In this example we will look at the Subscription for the `ansible-automation-platform-operator` which will show us the Channel, installPlanApproval, name, source, sourceNamespace, and startingCSV.
+Let's run another *ovn-trace*, this time on the pods from the reported failure scenario.
 
-Additionally, under status, it provided the InstallPlan.
-
-.Viewing a subscription
-[source,bash]
+[.wrap,console,role=execute]
 ----
-omc get subscriptions -n aap ansible-automation-platform-operator -o yaml
+ovn-trace --no-leader-only  --db unix:/var/run/ovn/ovnsb_db.sock worker-5.ocpv.tamlab.rdu2.redhat.com 'inport=="backend_sitea-backend-796cf44b87-l7mhb" && eth.src==0a:58:0a:81:06:0d && eth.dst==0a:58:0a:81:06:01 && ip4.src==10.129.6.13 && ip4.dst==10.129.6.15 && ip.ttl==64 && tcp.dst==80 && tcp.src==52888'
+----
 
-apiVersion: operators.coreos.com/v1alpha1
-kind: Subscription
+[source,console]
+----
+egress(dp="worker-5.ocpv.tamlab.rdu2.redhat.com", inport="stor-worker-5.ocpv.tamlab.rdu2.redhat.com", outport="frontend_sitea-frontend-8798d9cdc-77jj7")
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+ 2. ls_out_pre_acl (northd.c:6095): ip, priority 100, uuid c1ee92b5
+    reg0[0] = 1;
+    next;
+ 3. ls_out_pre_lb (northd.c:6305): ip, priority 100, uuid 2f4aa83e
+    reg0[2] = 1;
+    next;
+ 4. ls_out_pre_stateful (northd.c:6336): reg0[2] == 1, priority 110, uuid bcf2d2d5
+    ct_lb_mark;
+
+ct_lb_mark /* default (use --ct to customize) */
+------------------------------------------------
+ 5. ls_out_acl_hint (northd.c:6437): !ct.new && ct.est && !ct.rpl && ct_mark.blocked == 0, priority 4, uuid cfae0de0
+    reg0[8] = 1;
+    reg0[10] = 1;
+    next;
+ 8. ls_out_acl_action (northd.c:7346): reg8[30..31] == 0, priority 500, uuid 9ba0e4eb
+    reg8[30..31] = 1;
+    next(6);
+ 8. ls_out_acl_action (northd.c:7346): reg8[30..31] == 1, priority 500, uuid a72c3c38
+    reg8[30..31] = 2;
+    next(6);
+ 6. ls_out_acl_eval (northd.c:7175): reg8[30..31] == 2 && reg0[10] == 1 && (outport == @a3640229366109469754), priority 2000, uuid e5f2cb4b
+    reg8[17] = 1;
+    ct_commit { ct_mark.blocked = 1; ct_label.obs_point_id = 0; };
+    next;
+ 8. ls_out_acl_action (northd.c:7319): reg8[17] == 1, priority 1000, uuid b201ae3a
+    reg8[16] = 0;
+    reg8[17] = 0;
+    reg8[18] = 0;
+    reg8[30..31] = 0;
+----
+
+This time we see an abrupt end to the trace after we commit *ct_mark.blocked = 1* to drop traffic.
+
+[#analyzetrace]
+=== Analyzing the Trace
+
+Now that we have traced a successful path and a failing path, lets answer the question: How can communication between 2 pods work and fail between 2 other pods across the same 2 namespaces?
+
+Looking at the *ls_out_acl_eval* output from the working trace, we can see evaluation against an *ip4.src* of *a7965222081737101305* and an outport of *a822482823149801400*.
+
+[source,console]
+----
+6. ls_out_acl_eval (northd.c:7127): reg8[30..31] == 2 && reg0[8] == 1 && (ip4.src == {$a7965222081737101305} && outport == @a822482823149801400), priority 2001, uuid ad8d9913
+----
+
+Leveraging our learning from module 7, we know the *outport* maps to a *portgroup* and the *ip4.src* maps to an address set.
+
+First, let's take a look at the *portgroup*.
+
+[source,console,role=execute]
+----
+ovn-nbctl find Port_Group  name="a822482823149801400"
+----
+
+[source,console]
+----
+_uuid               : e9544740-5733-4db9-a4db-56022e3fa7b9
+acls                : [15e2a15a-2ab4-4fcb-9486-ecaada93ad9b]
+external_ids        : {"k8s.ovn.org/id"="default-network-controller:NetworkPolicy:frontend:allow-from-backend-to-siteb-frontend", "k8s.ovn.org/name"="frontend:allow-from-backend-to-siteb-frontend", "k8s.ovn.org/owner-controller"=default-network-controller, "k8s.ovn.org/owner-type"=NetworkPolicy}
+name                : a822482823149801400
+ports               : [d22f7f6b-31c0-49e1-a81d-d5c7197885b7]
+----
+
+From the output, we can see 3 pieces of important information
+
+1. *acls* -> there is 1 *UUID* -> *[15e2a15a-2ab4-4fcb-9486-ecaada93ad9b]*
+2. *ports* -> there is 1 *UUIDs* -> *[d22f7f6b-31c0-49e1-a81d-d5c7197885b7]*
+3. *external_ids* -> shows the policy was created from a *NetworkPolicy* in the *frontend* named *allow-from-backend-to-siteb-frontend* -> *NetworkPolicy:frontend:allow-from-backend-to-siteb-frontend*
+
+Next, lets take a look at the *access control list (ACL)* object.
+
+[source,console,role=execute]
+----
+ovn-nbctl list ACL 15e2a15a-2ab4-4fcb-9486-ecaada93ad9b
+----
+
+[source,console]
+----
+_uuid               : 15e2a15a-2ab4-4fcb-9486-ecaada93ad9b
+action              : allow-related
+direction           : to-lport
+external_ids        : {direction=Ingress, gress-index="0", ip-block-index="-1", "k8s.ovn.org/id"="default-network-controller:NetworkPolicy:frontend:allow-from-backend-to-siteb-frontend:Ingress:0:None:-1", "k8s.ovn.org/name"="frontend:allow-from-backend-to-siteb-frontend", "k8s.ovn.org/owner-controller"=default-network-controller, "k8s.ovn.org/owner-type"=NetworkPolicy, port-policy-protocol=None}
+label               : 0
+log                 : false
+match               : "ip4.src == {$a7965222081737101305} && outport == @a822482823149801400"
+meter               : acl-logging
+name                : "NP:frontend:allow-from-backend-to-siteb-frontend:Ingress:0"
+options             : {}
+priority            : 1001
+sample_est          : []
+sample_new          : []
+severity            : []
+tier                : 2
+----
+
+We can see that the ACL matches what we saw in the trace command for the *ip4.src* and *outport* and that the action is *allow-related* for all traffic.
+
+The ACL looks fine, so lets take a look at the *ip4.src* object, which is an address set.
+
+[source,console,role=execute]
+----
+ovn-nbctl list address_set a7965222081737101305
+----
+
+[source,console]
+----
+_uuid               : 569bb6ea-9283-454e-bb7c-3263248d48e1
+addresses           : ["10.129.6.11", "10.129.6.16"]
+external_ids        : {ip-family=v4, "k8s.ovn.org/id"="default-network-controller:Namespace:backend:v4", "k8s.ovn.org/name"=backend, "k8s.ovn.org/owner-controller"=default-network-controller, "k8s.ovn.org/owner-type"=Namespace}
+name                : a7965222081737101305
+----
+
+We can see that the *ip4.src* address set lists both backend pods as valid sources.
+
+So what’s the issue? If you look closely at the previous output, the *portgroup* only has 1 port listed: *d22f7f6b-31c0-49e1-a81d-d5c7197885b7*
+
+We have 2 frontend pods, but only 1 has their *port* on the *portgroup*, which explains why only 1 pod can communicate. 
+
+Let's take a look at that *port*.
+
+[source,console,role=execute]
+----
+ovn-nbctl lsp-get-addresses d22f7f6b-31c0-49e1-a81d-d5c7197885b7
+----
+
+[source,console]
+----
+0a:58:0a:81:06:11 10.129.6.17
+----
+
+Looking at the addresses, we can see that *10.129.6.17* matches *siteb-frontend-66f9f55ddc-9qcwr*, which is our working pod.
+
+Now lets take a look at the failure scenario. You can see:
+
+[source,console]
+----
+6. ls_out_acl_eval (northd.c:7175): reg8[30..31] == 2 && reg0[10] == 1 && (outport == @a3640229366109469754), priority 2000, uuid e5f2cb4b
+----
+
+The *ls_out_acl_eval* shows *outport == @a3640229366109469754* which results in *ct_mark.blocked = 1*. This is the exact same failure and *outport* we saw in module 7, meaning the outbound traffic to the backend pods is being blocked. You may think this is the same issue as module 7, but it is not. If we applied the *NetworkPolicy* we used to fix module 7, it would not fix module 8 because that *NetworkPolicy* only applied to the pods in the frontend (same) namespace. Because we are communicating between namespaces now, that policy will not help.
+
+If you look at the *NetworkPolicy* currently applied, you can see that the *podSelector* only matches on the *siteb-frontend* label, which aligns to the *siteb* pods, allowing them to communicate with any pods from the backend namespace. This is why the *sitea-frontend* pods can not communicate.
+
+[source,yaml]
+----
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
 metadata:
-  creationTimestamp: "2023-06-29T21:11:28Z"
-  generation: 5
-  labels:
-    operators.coreos.com/ansible-automation-platform-operator.aap: ""
-  name: ansible-automation-platform-operator
-  namespace: aap
-  resourceVersion: "700220891"
-  uid: fe232c2b-5c33-405a-929b-419a4191aeee
+  name: allow-from-backend-to-siteb-frontend
+  namespace: frontend
 spec:
-  channel: stable-2.4-cluster-scoped
-  installPlanApproval: Manual
-  name: ansible-automation-platform-operator
-  source: redhat-operators
-  sourceNamespace: openshift-marketplace
-  startingCSV: aap-operator.v2.3.0-0.1686242173
-status:
-  catalogHealth:
-  - catalogSourceRef:
-      apiVersion: operators.coreos.com/v1alpha1
-      kind: CatalogSource
-      name: certified-operators
-      namespace: openshift-marketplace
-      resourceVersion: "700220797"
-      uid: bd368dbe-e081-42d9-b9e6-278ee26d372a
-    healthy: true
-    lastUpdated: "2024-04-28T06:45:35Z"
-  - catalogSourceRef:
-      apiVersion: operators.coreos.com/v1alpha1
-      kind: CatalogSource
-      name: community-operators
-      namespace: openshift-marketplace
-      resourceVersion: "700220851"
-      uid: 753a9d96-bc3c-4499-aecd-3f68e9420a3d
-    healthy: true
-    lastUpdated: "2024-04-28T06:45:35Z"
-  - catalogSourceRef:
-      apiVersion: operators.coreos.com/v1alpha1
-      kind: CatalogSource
-      name: redhat-marketplace
-      namespace: openshift-marketplace
-      resourceVersion: "700220809"
-      uid: 77a4db7f-6abf-4e49-9ed1-a30a89c46d2d
-    healthy: true
-    lastUpdated: "2024-04-28T06:45:35Z"
-  - catalogSourceRef:
-      apiVersion: operators.coreos.com/v1alpha1
-      kind: CatalogSource
-      name: redhat-operators
-      namespace: openshift-marketplace
-      resourceVersion: "700220844"
-      uid: a786e921-ac4c-4a06-a119-577591414821
-    healthy: true
-    lastUpdated: "2024-04-28T06:45:35Z"
-  conditions:
-  - lastTransitionTime: "2024-04-28T06:45:35Z"
-    message: all available catalogsources are healthy
-    reason: AllCatalogSourcesHealthy
-    status: "False"
-    type: CatalogSourcesUnhealthy
-  - lastTransitionTime: "2023-09-07T22:13:50Z"
-    reason: RequiresApproval
-    status: "True"
-    type: InstallPlanPending
-  currentCSV: aap-operator.v2.4.0-0.1693440031
-  installPlanGeneration: 5
-  installPlanRef:
-    apiVersion: operators.coreos.com/v1alpha1
-    kind: InstallPlan
-    name: install-pqvgf
-    namespace: aap
-    resourceVersion: "427979356"
-    uid: e4880b85-62bc-4a9d-ba46-affeb6244577
-  installedCSV: aap-operator.v2.4.0-0.1692675723
-  installplan:
-    apiVersion: operators.coreos.com/v1alpha1
-    kind: InstallPlan
-    name: install-pqvgf
-    uuid: e4880b85-62bc-4a9d-ba46-affeb6244577
-  lastUpdated: "2024-04-28T06:45:35Z"
-  state: UpgradePending
+  podSelector:
+    matchLabels:
+      deployment: siteb-frontend
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: backend
+  policyTypes:
+  - Ingress
 ----
 
-[#installplan]
-Finally, we will look at the InstallPlan which defines a set of resources to be created in order to install or upgrade to a specific version of a ClusterService defined by a CSV.
+[#resolvingtheissue]
+=== Resolving the Connectivity Issue
 
-.Viewing an installplan
-[source,bash]
+Now that we know the issue, there are 2 possible solutions.
+
+1. Create a new *NetworkPolicy* that allows *sitea-frontend* to reach the backend pods. This would be the least permissive and most fine grained option.
+
+[source,yaml]
 ----
-omc get installplan install-pqvgf -o yaml
-
-apiVersion: operators.coreos.com/v1alpha1
-kind: InstallPlan
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
 metadata:
-  creationTimestamp: "2023-09-07T22:13:33Z"
-  generateName: install-
-  generation: 1
-  labels:
-    operators.coreos.com/ansible-automation-platform-operator.aap: ""
-  name: install-pqvgf
-  namespace: aap
-  ownerReferences:
-  - apiVersion: operators.coreos.com/v1alpha1
-    blockOwnerDeletion: false
-    controller: false
-    kind: Subscription
-    name: ansible-automation-platform-operator
-    uid: fe232c2b-5c33-405a-929b-419a4191aeee
-  resourceVersion: "427979731"
-  uid: e4880b85-62bc-4a9d-ba46-affeb6244577
+  name: allow-from-backend-to-sitea-frontend
+  namespace: frontend
 spec:
-  approval: Manual
-  approved: false
-  clusterServiceVersionNames:
-  - aap-operator.v2.4.0-0.1693440031
-  generation: 5
+  podSelector:
+    matchLabels:
+      deployment: sitea-frontend
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: backend
+  policyTypes:
+  - Ingress
 ----
+
+[start=2]
+2. Edit and relax the existing *NetworkPolicy* by removing the *podSelector* *matchLabels*. This is a broader policy and would also allow any other new pod in frontend to be able to communicate with the backend pods.
+
+[source,yaml]
+----
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-backend-to-frontend
+spec:
+  podSelector: {}
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: backend
+  policyTypes:
+  - Ingress
+----
+
+Let us know if you have any questions or feel free to move on to the next section!

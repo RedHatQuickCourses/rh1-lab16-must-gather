@@ -1,199 +1,298 @@
-= Analyzing etcd performance
+= Debugging OVN-Kubernetes - The Setup
 :prewrap!:
 
-The brain of any good Kubernetes cluster is etcd (pronounced et-see-dee), is an open source, distributed, consistent key-value store for shared configuration, service discovery, and scheduler coordination of distributed systems or clusters of machines.
+The Software Defined Network (SDN) used in the OpenShift Container Platform is based off the upstream OVN-Kubernetes project and serves as the backbone for all container and virtual machine networking needs.
 
-As the primary datastore of Kubernetes, etcd stores and replicates all Kubernetes cluster states. Since it is a critical component of a Kubernetes cluster it is important that etcd has a reliable approach to its configuration and management and is hosted on hardware that is able to support it's rigorous demands. When etcd is experiencing performance issues, then entire cluster suffers and can become unstable and unusable.
+OVN-Kubernetes (Open Virtual Networking - Kubernetes) is an open-source project that provides a robust networking solution for Kubernetes clusters with OVN (Open Virtual Networking) and Open vSwitch (Open Virtual Switch) at its core. It is a Kubernetes networking conformant plugin written according to the CNI (Container Network Interface) specifications.
 
-In this module we will utilize a python script to analyze the etcd pod logs in an OpenShift must-gather to help identify common errors and correlate those errors.
+Everyone knows it's there, but how do we debug it? When you run into an issue, how do you narrow down the cause?
 
-[#gettingstarted]
-== etcd-ocp-diag.py
-. With this python script we will be able to identify common errors in the etc pod logs including:
-** "Apply Request Took Too Long" - etcd took longer than expected to apply the request.
-** "Failed to Send Out Heartbeat" - The etcd node took longer than expected to send out a heart beat.
-** "Lost Leader" and "Elected Leader" - The node hasn't heard from the leader in a set period causing an election
-** "wal: Sync Duration" - The Write Ahead Log Sync Duration took too long.
-** "The Clock Difference Against Peer" - The Peers have too large of a clock difference/
-** "Server is Likely Overloaded" - This error is a direct result of disk performance per etcd docs.
-** "Sending Buffer is Full" - The sending buffer for etcd raft messages is full due to slowness of other nodes.
-** and more.
+In this section of the lab, we are going to walk you through 3 scenarios and how to leverage tools like *ovnkube-trace*, *ovn-trace* and *ovn-nbctl* to identify and resolve network communication issues between internal and external resouces.
 
-.Understanding etcd-ocp-diag.py
+[#thesetup]
+== Lab Setup
 
-[source,bash]
-----
-etcd-ocp-diag.py --help
+[NOTE]
+=====
+This lab is not using a running OpenShift Cluster.
 
-usage: etcd-ocp-diag.py [-h] --path PATH [--ttl] [--heartbeat] [--election] [--fdatasync] [--buffer] [--etcd_timeout] [--pod POD] [--date DATE] [--compare] [--errors] [--stats] [--previous] [--rotated]
+The following scenarios we're deployed into a running OpenShift Cluster and a backup of the OVN and OVS databases, along with flows and interfaces, were restored into this demo environment.
 
-Process etcd logs and gather statistics.
+All commands and outputs yield the same results as if this OVN-Kubernetes dump was running in an OpenShift Cluster.
+=====
 
-options:
-  -h, --help      show this help message and exit
-  --path PATH     Path to the must-gather
-  --ttl           Check apply request took too long
-  --heartbeat     Check failed to send out heartbeat
-  --election      Check election issues
-  --fdatasync     Check slow fdatasync
-  --buffer        Check sending buffer is full
-  --etcd_timeout  Check etcdserver: request timed out
-  --pod POD       Specify the pod to analyze
-  --date DATE     Specify date for error search in YYYY-MM-DD format
-  --compare       Display only dates or times that happen in all pods
-  --errors        Display etcd errors
-  --stats         Display etcd stats
-  --previous      Use previous logs
-  --rotated       Use rotated logs
-----
+[#theapplication]
+=== The Demo Application
 
-[#stats]
-== etcd Error Stats
+What does our example application look like?
 
-. The first thing you should check is to see if there are performance issues affecting the etcd cluster. To do this we run the `--stats` which looks for `Took Too Long` error messages, collects the `expected` time, and then calculated the `maximum` time, the `minimum` time over the `expected` time, the `median`, and the `average` along with the `count` and then displays the information. It also does the same thing for the `slow fdatasync` error message.
-
-. If you encounter a large number (over 100 errors a day average) or your Maximums are near 1 Second or higher, then you want to dig deeper into the etcd performance to see when it is happening and if we see any issues elsewhere in the cluster.
-
-.Checking for etcd Error Stats
-[source,bash]
-----
-cd ~/Module6/
-----
+For this lab, we will trace traffic flows between *2 frontend pods*, *2 backend pods* and *1 virtual machine* across 3 different namespaces and an external source.
 
 [source,bash]
 ----
-etcd-ocp-diag.py --path module6-must-gather.6521552859184261155/ --stats
-
-Stats about etcd "apply request took too long" messages: etcd-ocp4-2nvq7-master-0
-	First Occurrence: 2024-07-28T04:00:27
-	Last Occurrence: 2024-08-14T15:18:23
-	Maximum: 2515.8442ms
-	Minimum: 200.1755ms
-	Median: 554.2048ms
-	Average: 607.3171ms
-	Count: 3614
-	Expected: 200ms
-
-etc..
+NAME                              READY   STATUS    RESTARTS   AGE   IP            NODE                                   NOMINATED NODE   READINESS GATES
+sitea-frontend-8798d9cdc-77jj7    1/1     Running   0          14d   10.129.6.15   worker-5.ocpv.tamlab.rdu2.redhat.com   <none>           <none>
+siteb-frontend-66f9f55ddc-9qcwr   1/1     Running   0          14d   10.129.6.17   worker-5.ocpv.tamlab.rdu2.redhat.com   <none>           <none>
+sitea-backend-796cf44b87-l7mhb    1/1     Running   0          14d   10.129.6.13   worker-5.ocpv.tamlab.rdu2.redhat.com   <none>           <none>
+siteb-backend-5b765679b5-l4gp6    1/1     Running   0          14d   10.129.6.14   worker-5.ocpv.tamlab.rdu2.redhat.com   <none>           <none>
+virt-launcher-external-vm-x7gnx   1/1     Running   0          59m   10.129.6.209  worker-5.ocpv.tamlab.rdu2.redhat.com   <none>           1/1
 ----
 
-[#commonerrors]
-== Common Errors
+Now that we know what the application looks like, what other information do we need? The output above gives us our pod IPs, but we also need MAC addresses and to check if any of our containers or VMs are using seconday networks. From the output below, we can see all of our IP and MAC information and that our external virtual machine is connected to a secondary network *default/vlan530*.
 
-. etcd has common errors to let you know what issues are affecting your cluster this script lets you look for them quickly to then help determine what problems you should be focusing on.
-
-. To do this you run `etcd-ocp-diag.py --path <path_to_must_gather> --errors` and it will search all of the etcd Pods and return the Pod Name, Error, and the Count.
-
-.Reviewing Common Errors
-[source,bash]
+[.wrap,console,role=execute]
 ----
-etcd-ocp-diag.py --path module6-must-gather.6521552859184261155/ --errors
-
-POD                       	ERROR                                                 	COUNT
-etcd-ocp4-2nvq7-master-0	waiting for ReadIndex response took too long, retrying	 295
-etcd-ocp4-2nvq7-master-0	slow fdatasync                                        	  60
-etcd-ocp4-2nvq7-master-0	apply request took too long                           	3614
-etcd-ocp4-2nvq7-master-0	leader is overloaded likely from slow disk            	 500
-etcd-ocp4-2nvq7-master-0	elected leader                                        	   9
+oc get pods -n frontend sitea-frontend-8798d9cdc-77jj7 -o yaml | yq '.metadata.annotations.["k8s.ovn.org/pod-networks"]'
 ----
 
-[#singleerrors]
-== Searching for Specific Errors
-
-. etcd has common errors to let you know what issues are affecting your cluster this script lets you look for them quickly to then help determine what problems you should be focusing on.
-
-. To do this you run `etcd-ocp-diag.py --path <path_to_must_gather> --ttl` and it will search all of the etcd Pods and return the Pod Name, Date, and the Count.
-
-. In addition to "Took Too Long" errors you can also use the following sub-commands:
-
-[source,bash]
+[.wrap,json]
 ----
-  --heartbeat     Check failed to send out heartbeat
-  --election      Check election issues
-  --fdatasync     Check slow fdatasync
-  --buffer        Check sending buffer is full
-  --etcd_timeout  Check etcdserver: request timed out
+{"default":{"ip_addresses":["10.129.6.15/23"],"mac_address":"0a:58:0a:81:06:0f","gateway_ips":["10.129.6.1"],"routes":[{"dest":"10.128.0.0/14","nextHop":"10.129.6.1"},{"dest":"172.30.0.0/16","nextHop":"10.129.6.1"},{"dest":"169.254.0.5/32","nextHop":"10.129.6.1"},{"dest":"100.64.0.0/16","nextHop":"10.129.6.1"}],"ip_address":"10.129.6.15/23","gateway_ip":"10.129.6.1","role":"primary"}}
 ----
 
-.Using Sub-Commands to look for Specific Errors
-[source,bash]
+[.wrap,console,role=execute]
 ----
-etcd-ocp-diag.py --path module6-must-gather.6521552859184261155/ --ttl | sort -u -k3,3nr
-
-POD                       	DATE      	COUNT
-etcd-prodshift-2nvq7-master-2	2024-08-14	952
-etcd-prodshift-2nvq7-master-1	2024-08-14	887
-etcd-prodshift-2nvq7-master-1	2024-08-13	805
-etcd-prodshift-2nvq7-master-2	2024-08-13	744
-etcd-prodshift-2nvq7-master-0	2024-08-14	702
-etcd-prodshift-2nvq7-master-2	2024-08-12	627
-etcd-prodshift-2nvq7-master-1	2024-08-12	579
-etcd-prodshift-2nvq7-master-0	2024-08-13	550
-etcd-prodshift-2nvq7-master-0	2024-08-12	455
-etcd-prodshift-2nvq7-master-2	2024-08-11	360
-etcd-prodshift-2nvq7-master-1	2024-08-11	333
-etcd-prodshift-2nvq7-master-1	2024-08-10	288
-etcd-prodshift-2nvq7-master-2	2024-08-09	268
+oc get pods -n frontend siteb-frontend-66f9f55ddc-9qcwr -o yaml | yq '.metadata.annotations.["k8s.ovn.org/pod-networks"]'
 ----
 
-. After you return the results for all dates and pods, you can then drill down further by specifying the `--date` and/or the `--pod` command to return the hour and minute the error happened and results just for one specific pod.
-
-.Using the Date and Pod Options
-
-[source,bash]
+[.wrap,json]
 ----
-etcd-ocp-diag.py --path module6-must-gather.6521552859184261155/ --ttl --date 2024-08-14 --pod etcd-prodshift-2nvq7-master-1 | sort -k3,3rn
-
-POD                       	DATE 	COUNT
-etcd-prodshift-2nvq7-master-1	00:10	26
-etcd-prodshift-2nvq7-master-1	05:39	21
-etcd-prodshift-2nvq7-master-1	06:08	21
-etcd-prodshift-2nvq7-master-1	05:41	20
-etcd-prodshift-2nvq7-master-1	14:21	20
-etcd-prodshift-2nvq7-master-1	15:12	20
-etcd-prodshift-2nvq7-master-1	05:54	19
+{"default":{"ip_addresses":["10.129.6.17/23"],"mac_address":"0a:58:0a:81:06:11","gateway_ips":["10.129.6.1"],"routes":[{"dest":"10.128.0.0/14","nextHop":"10.129.6.1"},{"dest":"172.30.0.0/16","nextHop":"10.129.6.1"},{"dest":"169.254.0.5/32","nextHop":"10.129.6.1"},{"dest":"100.64.0.0/16","nextHop":"10.129.6.1"}],"ip_address":"10.129.6.17/23","gateway_ip":"10.129.6.1","role":"primary"}}
 ----
 
-. Finally, you can use the `--compare` command to see when errors happened on the same date. You can combine it with the `--date` command to narrow issues down to specifics hours or minutes.
-
-.Using Compare
-[source,bash]
+[.wrap,console,role=execute]
 ----
-etcd-ocp-diag.py --path module6-must-gather.6521552859184261155/ --ttl --compare
+oc get pods -n backend sitea-backend-796cf44b87-l7mhb -o yaml | yq '.metadata.annotations.["k8s.ovn.org/pod-networks"]'
+----
 
-Date: 2024-07-28
-POD                            COUNT
-etcd-ocp4-2nvq7-master-0     121
-etcd-ocp4-2nvq7-master-1     60
-etcd-ocp4-2nvq7-master-2     98
+[.wrap,json]
+----
+{"default":{"ip_addresses":["10.129.6.13/23"],"mac_address":"0a:58:0a:81:06:0d","gateway_ips":["10.129.6.1"],"routes":[{"dest":"10.128.0.0/14","nextHop":"10.129.6.1"},{"dest":"172.30.0.0/16","nextHop":"10.129.6.1"},{"dest":"169.254.0.5/32","nextHop":"10.129.6.1"},{"dest":"100.64.0.0/16","nextHop":"10.129.6.1"}],"ip_address":"10.129.6.13/23","gateway_ip":"10.129.6.1","role":"primary"}}
+----
 
-Date: 2024-07-29
-POD                            COUNT
-etcd-ocp4-2nvq7-master-0     112
-etcd-ocp4-2nvq7-master-1     83
-etcd-ocp4-2nvq7-master-2     58
+[.wrap,console,role=execute]
+----
+oc get pods -n backend siteb-backend-5b765679b5-l4gp6 -o yaml | yq '.metadata.annotations.["k8s.ovn.org/pod-networks"]'
+----
 
-Date: 2024-07-30
-POD                            COUNT
-etcd-ocp4-2nvq7-master-0     133
-etcd-ocp4-2nvq7-master-1     114
-etcd-ocp4-2nvq7-master-2     152
+[.wrap,json]
+----
+{"default":{"ip_addresses":["10.129.6.14/23"],"mac_address":"0a:58:0a:81:06:0e","gateway_ips":["10.129.6.1"],"routes":[{"dest":"10.128.0.0/14","nextHop":"10.129.6.1"},{"dest":"172.30.0.0/16","nextHop":"10.129.6.1"},{"dest":"169.254.0.5/32","nextHop":"10.129.6.1"},{"dest":"100.64.0.0/16","nextHop":"10.129.6.1"}],"ip_address":"10.129.6.14/23","gateway_ip":"10.129.6.1","role":"primary"}}
+----
+
+[.wrap,console,role=execute]
+----
+oc get pods -n external virt-launcher-external-vm-x7gnx -o yaml | yq '.metadata.annotations.["k8s.ovn.org/pod-networks"]'
+----
+
+[.wrap,json]
+----
+{"default":{"ip_addresses":["10.129.6.209/23"],"mac_address":"0a:58:0a:81:06:d1","gateway_ips":["10.129.6.1"],"routes":[{"dest":"10.128.0.0/14","nextHop":"10.129.6.1"},{"dest":"172.30.0.0/16","nextHop":"10.129.6.1"},{"dest":"169.254.0.5/32","nextHop":"10.129.6.1"},{"dest":"100.64.0.0/16","nextHop":"10.129.6.1"}],"ip_address":"10.129.6.209/23","gateway_ip":"10.129.6.1","role":"primary"},"default/vlan530":{"ip_addresses":null,"mac_address":"02:a1:3b:00:00:15","role":"secondary"}}
+----
+
+
+You can also pull the networking information of the VM directly off the Virtual Machine Instance (vmi) object.
+
+[.wrap,console,role=execute]
+----
+oc get vmi -n external -o wide
 ----
 
 [source,bash]
 ----
-etcd-ocp-diag.py --path module6-must-gather.6521552859184261155/ --ttl --date 2024-07-28 --compare
-
-Date: 04:02
-POD                            COUNT
-etcd-ocp4-2nvq7-master-0     8
-etcd-ocp4-2nvq7-master-2     13
-
-Date: 05:16
-POD                            COUNT
-etcd-ocp4-2nvq7-master-0     14
-etcd-ocp4-2nvq7-master-1     12
-etcd-ocp4-2nvq7-master-2     15
+NAME          AGE   PHASE     IP             NODENAME                               READY   LIVE-MIGRATABLE   PAUSED
+external-vm   72m   Running   10.6.153.247   worker-5.ocpv.tamlab.rdu2.redhat.com   True    True
 ----
 
-Debugging etcd can be complex and there are often a handful of potential root causes. If you find a customer cluster that is showing signs of etcd performance issues, the best course of action is to open a support ticket to engage with our experts. You can also determine next steps by reviewing our detailed etcd debugging article found at https://access.redhat.com/articles/6271341
+[.wrap,console,role=execute]
+----
+oc get vmi -n external external-vm -o yaml | yq '.status.interfaces'
+----
+
+[source,yaml]
+----
+- infoSource: domain, guest-agent, multus-status
+  interfaceName: eth0
+  ipAddress: 10.6.153.247
+  ipAddresses:
+    - 10.6.153.247
+    - 2620:52:9:1699:a1:3bff:fe00:15
+  linkState: up
+  mac: 02:a1:3b:00:00:15
+  name: default
+  podInterfaceName: pod37a8eec1ce1
+  queueCount: 1
+----
+
+[#thenetpols]
+=== Network Policies
+
+We also know that our cluster has some default *NetworkPolicies* and *MultiNetworkPolicies* that get applied to every new *Namespace*.
+
+[source,yaml]
+----
+kind: NetworkPolicy
+apiVersion: networking.k8s.io/v1
+metadata:
+  name: default-deny
+  namespace: frontend
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+----
+
+[source,yaml]
+----
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-openshift-ingress
+  namespace: frontend
+spec:
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          network.openshift.io/policy-group: ingress
+  podSelector: {}
+  policyTypes:
+  - Ingress
+----
+
+[source,yaml]
+----
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-backend-to-siteb-frontend
+  namespace: frontend
+spec:
+  podSelector:
+    matchLabels:
+      deployment: siteb-frontend
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: backend
+  policyTypes:
+  - Ingress
+----
+
+[source,yaml]
+----
+apiVersion: k8s.cni.cncf.io/v1beta1
+kind: MultiNetworkPolicy
+metadata:
+  annotations:
+    k8s.v1.cni.cncf.io/policy-for: default/vlan530
+  name: deny-by-default
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+----
+
+[source,yaml]
+----
+apiVersion: k8s.cni.cncf.io/v1beta1
+kind: MultiNetworkPolicy
+metadata:
+  annotations:
+    k8s.v1.cni.cncf.io/policy-for: default/vlan530
+  name: egressallow-gh
+spec:
+    egress:
+    - to:
+      - ipBlock:
+          cidr: 140.82.113.0/24
+      - ipBlock:
+          cidr: 8.8.8.8/32
+    podSelector:
+      matchLabels:
+        internet: "true"
+    policyTypes:
+    - Egress
+----
+
+[#environmentsetup]
+=== Setup the OVN Environment
+
+To begin, lets start our OVN environment by moving into the *ModuleOVN* directory and executing the start script.
+
+[source,console,role=execute]
+----
+cd ~/ModuleOVN/
+----
+
+[source,console,role=execute]
+----
+/home/lab-user/ModuleOVN/ovs-dbg/bin/ovs-offline -w /home/lab-user/ModuleOVN/ovs-offline start
+----
+
+After executing the above command, you will see output of 4 containers starting.
+
+[source,console]
+----
+Starting container ovsdb-server-ovn_nb
+7c3f080cf89e038255fc2b35825ce69dc85440dfd48864b8b4876bc14c4473ee
+Starting container ovsdb-server-ovn_sb
+270f9af1197081df32789c541eaf54c77e5ccadfee560ad9895fd19572432d16
+Starting container ovsdb-server-ovs
+066bd7f2e5d4c5023c7e552a273cd318add2489d06c4e46cfe9e2340bcac0bc6
+Starting container ovs-vswitchd
+b0bc4411308193f003731553655ec405fa04f6d9848a213e6b6c653ffbe80b5e
+----
+
+When that is finished, confirm your 4 containers are running.
+
+[source,console,role=execute]
+----
+podman ps
+----
+
+[source,console]
+----
+CONTAINER ID  IMAGE                         COMMAND         CREATED        STATUS        PORTS       NAMES
+7c3f080cf89e  localhost/ovs-offline:latest  ovsdb-ovn_nb    5 minutes ago  Up 5 minutes              ovsdb-server-ovn_nb
+270f9af11970  localhost/ovs-offline:latest  ovsdb-ovn_sb    5 minutes ago  Up 5 minutes              ovsdb-server-ovn_sb
+066bd7f2e5d4  localhost/ovs-offline:latest  ovsdb-ovs       5 minutes ago  Up 5 minutes              ovsdb-server-ovs
+b0bc44113081  localhost/ovs-offline:latest  vswitchd-dummy  4 minutes ago  Up 4 minutes              ovs-vswitchd
+----
+
+The last step is to move into the pre-created execution environment by sourcing the following file. This produces a number of *alias* commands to allow for easier execution of commands against the OVN environment.
+
+[source,console,role=execute]
+----
+source /tmp/ovs-offline/bin/activate
+----
+
+You will now see your terminal change, pre-pending *(ovs-offline)* to your existing prompt *[lab-user@rhel9 ModuleOVN]$*.
+
+[source,console]
+----
+* You can now run the following offline commands directly:
+      ovs-vsctl [...]
+      ovsdb-client [...]
+
+      ovn-nbctl [...]
+      ovsdb-client [...] $OVN_NB_DB
+
+      ovn-sbctl [...]
+      ovsdb-client [...] $OVN_SB_DB
+
+* You can restore your previous environment with:
+      ovs-offline-deactivate
+(ovs-offline) [lab-user@rhel9 ModuleOVN]$
+----
+
+To confirm your environment is up, run the following command which will print an overview of the database contents.
+
+[source,console,role=execute]
+----
+ovn-nbctl show
+----
+
+Now that we know what the demo environment looks like and you have started the OVN environment, let's get into the first exercise! If you have any issues or questions, let us know.

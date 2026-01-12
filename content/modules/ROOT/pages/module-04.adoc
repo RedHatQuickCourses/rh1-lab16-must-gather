@@ -1,304 +1,449 @@
-= What is overloading my API?
+= Analyzing etcd performance
 :prewrap!:
 
-A customer reported an issue where access to the OpenShift API was intermittent and or slow. +
+The brain of any good Kubernetes cluster is etcd (pronounced et-see-dee), an open source, distributed, consistent key-value store for shared configuration, service discovery, and scheduler coordination of distributed systems or clusters of machines.
 
-.The customer provided the following information:
-************************************************
-While upgrading from OpenShift v4.12 to 4.13, we saw a spike in `Readiness probe for <pod> failed` logs. We usually see a few hundred of these per minute, but it has spiked to 11,000 in one minute from 09:55 PST / 17:55 UTC.
+As the primary datastore of Kubernetes, etcd stores and replicates all Kubernetes cluster state. Since it is a critical component of a Kubernetes cluster it is important that etcd has a reliable approach to its configuration and management and is hosted on hardware that is able to support its rigorous demands. When etcd is experiencing performance issues, then entire cluster suffers and can become unstable and unusable.
 
-These probe failures caused several pods in a `Deployment` or `StatefulSet` to restart at the same time, causing application downtimes as the pods recovered.
-************************************************
+In this module we will utilize a python script to analyze the etcd pod logs in an OpenShift must-gather to help identify common errors and correlate those errors to specific time frames.
 
-[#theapi]
-== What is hitting my API?
+[#gettingstarted]
+== etcd-ocp-diag.py
+With this python script we will be able to identify common errors in the etc pod logs including:
 
-How do we check who, what and how often something is hitting the API of an OpenShift cluster?
+* "Apply Request Took Too Long" - etcd took longer than expected to apply the request.
+* "Failed to Send Out Heartbeat" - The etcd node took longer than expected to send out a heart beat.
+* "Lost Leader" and "Elected Leader" - The node hasn't heard from the leader in a set period causing an election
+* "wal: Sync Duration" - The Write Ahead Log Sync Duration took too long.
+* "The Clock Difference Against Peer" - The Peers have too large of a clock difference/
+* "Server is Likely Overloaded" - This error is a direct result of disk performance per etcd docs.
+* "Sending Buffer is Full" - The sending buffer for etcd raft messages is full due to slowness of other nodes.
+* and more.
 
-In this lab we are going to explore the usage of the `OpenShift Cluster Debug Tools`, specifically `kubectl-dev_tool` and the `kubectl-dev_tool audit` subcommand.
-
-https://github.com/openshift/cluster-debug-tools/
-
-In addition to the standard must-gather, there are a number of additional variants for collecting data for special use cases.
-
-For this exercise, we asked the customer to collect the audit logs from their cluster so we can analyze every request going to the API.
-
-[TIP]
-=====
-Can you use the following command to collect an `audit log` `must-gather`:
-
-`oc adm must-gather -- /usr/bin/gather_audit_logs`
-
-This will produce a `must-gather` style directory that can be zipped and uploaded to a support case.
-=====
-
-[#explore]
-== Explore the `kubectl-dev_tool audit` command
-
-Lets take a look at the `kubectl-dev_tool audit` subcommand by running it with the `-h` flag to look at the help screen.
-
-On this screen, you will find 5 examples to give you some understanding of how to use the tool.
-
-[TIP]
-====
-When using the `-f` flag, you can pass a single file, as in the example, or the entire directory.
-
-`-f 'audit_logs/kube-apiserver'`
-====
-
-[#firstrun]
-== Run a command
-
-Let's run a command against the `kube-apiserver` and see what kind of information we get back.
-
-[source,bash]
+.Understanding etcd-ocp-diag.py
+[.wrap,console,role=execute]
 ----
-cd ~/Module4/module4-must-gather-audit-log/data/tmp.nTGcWFOdf5/quay-io-openshift-release-dev-ocp-v4-0-art-dev-sha256-b9694710390d7e99f1c26959025d6399f6fb5e9809ae49a336a9a6b3dad1b565/
+cd ~/Module4/
 ----
 
-Depending on the amount of data and the complexity of the search, it can take some time to process.
-
-Using the example from the help page, we can run a command like this:
-
-[source,bash]
+[.wrap,console,role=execute]
 ----
-kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --verb=get --resource='*.*' --resource='-subjectaccessreviews.*' --resource='-tokenreviews.*' | more
-----
-
-In this case, we are looking at individual `GET` requests, how long they took, what they accessed and who made the request. 
-
-[source,bash]
-----
-23:03:59 [   GET][     1.095ms] [200] /livez                                  [system:anonymous]
-23:04:00 [   GET][       352µs] [200] /.well-known/oauth-authorization-server [system:anonymous]
-23:04:00 [   GET][       196µs] [200] /.well-known/oauth-authorization-server [system:anonymous]
-----
-
-[NOTE]
-====
-The larger and busier the cluster, the shorter the audit log duration will be.
-
-If you have a requirement to maintain or potentially review the audit logs, you need to send them to an external logging source for retention. 
-
-For this lab, each `kubectl-dev_tool` commands takes approximately 50 seconds to run.
-====
-
-[#theissue]
-== Checking for issues
-
-Now that we know a little bit about the `kubectl-dev_tool`, let's look at our `audit log must-gather` for potential issues.
-
-[TIP]
-====
-There is a helpful flag you can use `-o top` which will count, group and display the top 10 entries for your search. 
-====
-
-Start by taking a high level view. You can be both broad and granular with audit logs, but unless you know exactly what you're looking for, it's best to cast a wide net.
-
-Look at the top usage for the common `--by=` groups like `resource` and `user`
-
-The first thing you will see is a log outlining the `count` (number of records), followed by a time range and duration for the period the audit logs cover.
-
-[source,bash]
-----
-count: 2181977, first: 2022-02-07T20:11:40Z, last: 2022-02-08T00:59:59Z, duration: 4h48m18.666203s
-----
-
-After that, you will see the returned data set.
-
-`data by resource`
-[source,bash]
-----
-464191x              v1/nodes
-372952x              v1/configmaps
-357233x              v1/pods
-99403x               v1/secrets
-99280x               authorization.k8s.io/v1/subjectaccessreviews
-96385x               coordination.k8s.io/leases
-93652x               v1/persistentvolumeclaims
-92327x               v1/persistentvolumes
-50571x               v1/namespaces
-34385x               apps/deployments
-----
-
-`data by user`
-[source,bash]
-----
-446278x              system:serviceaccount:openshift-example-sysdig-agent:sysdig-agent
-76068x               system:apiserver
-63661x               system:serviceaccount:openshift-apiserver:openshift-apiserver-sa
-39312x               user@identity
-36799x               system:serviceaccount:openshift-operators-redhat:elasticsearch-operator
-33976x               system:serviceaccount:kube-system:horizontal-pod-autoscaler
-33303x               system:serviceaccount:openshift-etcd-operator:etcd-operator
-30875x               system:serviceaccount:openshift-operator-lifecycle-manager:olm-operator-serviceaccount
-29274x               system:serviceaccount:openshift-cluster-storage-operator:csi-snapshot-controller-operator
-28468x               system:serviceaccount:openshift-apiserver-operator:openshift-apiserver-operator
-----
-
-
-.*Click to show some commands if you need a hint*
-[%collapsible]
-====
-[source,bash]
-----
-kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --by=resource -otop
+etcd-ocp-diag.py -h
 ----
 
 [source,bash]
 ----
-kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --by=user -otop
+usage: etcd-ocp-diag.py [-h] --path PATH [--ttl] [--heartbeat] [--election] [--lost_leader] [--fdatasync] [--buffer] [--overloaded] [--etcd_timeout] [--pod POD] [--date DATE] [--compare] [--errors] [--stats] [--previous] [--rotated] [-i]
+
+Process etcd logs and gather statistics.
+
+options:
+  -h, --help         show this help message and exit
+  --path PATH        Path to the must-gather
+  --ttl              Check apply request took too long
+  --heartbeat        Check failed to send out heartbeat
+  --election         Checks for leader elections messages
+  --lost_leader      Checks for lost leader errors
+  --fdatasync        Check slow fdatasync
+  --buffer           Check sending buffer is full
+  --overloaded       Check leader is overloaded likely from slow disk
+  --etcd_timeout     Check etcdserver: request timed out
+  --pod POD          Specify the pod to analyze
+  --date DATE        Specify date for error search in YYYY-MM-DD format
+  --compare          Display only dates or times that happen in all pods
+  --errors           Display etcd errors
+  --stats            Display etcd stats
+  --previous         Use previous logs
+  --rotated          Use rotated logs
+  -i, --interactive  Run in interactive mode
 ----
-====
 
-[#thedata]
-== Evaluate and dig deeper
+[#commonerrors]
+== Common Errors
 
-We spotted something suspicious, so let's drill down a little deeper.
+When investigating potential *etcd* performance issues, we first need to establish which errors are occurring in the *etcd* pods. To do this we utilize the *--errors* option of the *etcd-ocp-diag.py* script.
 
-[TIP]
-====
-When evaluating the data, always factor in things like the total number of requests, time period and the number of nodes.
-====
+Comparing these two clusters below we can see that both have errors for *Apply Request Took Too Long* which is a great indicator of performance issues but we also see *leader is overloaded likely from slow disk*, and in the second cluster we see *leader elections* which is a potential sign of major issues.
 
-.*Click to show some details if you need a hint*
-[%collapsible]
-====
-Our top 3 resources from the previous command were `nodes`, `configmaps` and `pods`:
-
-[source,bash]
+.Reviewing Common Errors
+[.wrap,console,role=execute]
 ----
-464191x              v1/nodes
-372952x              v1/configmaps
-357233x              v1/pods
-----
-
-Our top 3 users from the previous command were `sysdig-agent`, `apiserver` and `openshift-apiserver-sa`
-
-[source,bash]
-----
-446278x              system:serviceaccount:openshift-example-sysdig-agent:sysdig-agent
-76068x               system:apiserver
-63661x               system:serviceaccount:openshift-apiserver:openshift-apiserver-sa
-----
-====
-
-One of those sticks out, but let's first take a look at our top 3 resources. For this we can use the `--resource=` flag, in addition to `--by=` and `-o top` to down on a specific resource.
-
-.*Click to show some details if you need a hint*
-[%collapsible]
-====
-
-[source,bash]
-----
-kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --resource=configmaps -otop --by=user
+etcd-ocp-diag.py --path Cluster_1/must-gather.local --errors
 ----
 
 [source,bash]
 ----
-kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --resource=pods -otop --by=user
+POD                             ERROR                                                   COUNT
+etcd-master-0.prod.example.com  waiting for ReadIndex response took too long, retrying    24
+etcd-master-0.prod.example.com  apply request took too long                             6105
+etcd-master-0.prod.example.com  request stats                                           2829
+etcd-master-1.prod.example.com  waiting for ReadIndex response took too long, retrying     9
+etcd-master-1.prod.example.com  apply request took too long                             2593
+etcd-master-1.prod.example.com  leader is overloaded likely from slow disk               330
+etcd-master-1.prod.example.com  request stats                                           1075
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path Cluster_2/must-gather.local --errors
 ----
 
 [source,bash]
 ----
-kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --resource=nodes -otop --by=user
+POD                     ERROR                                                   COUNT
+etcd-master0-openshift  waiting for ReadIndex response took too long, retrying    505
+etcd-master0-openshift  slow fdatasync                                             25
+etcd-master0-openshift  apply request took too long                             17339
+etcd-master0-openshift  leader is overloaded likely from slow disk                504
+etcd-master0-openshift  elected leader                                              3
+etcd-master0-openshift  lost leader                                                 3
+etcd-master0-openshift  lease not found                                             1
+etcd-master0-openshift  request stats                                           16229
+etcd-master1-openshift  waiting for ReadIndex response took too long, retrying    273
+etcd-master1-openshift  slow fdatasync                                             17
+etcd-master1-openshift  apply request took too long                              7087
+etcd-master1-openshift  leader is overloaded likely from slow disk                214
+etcd-master1-openshift  elected leader                                              1
+etcd-master1-openshift  lost leader                                                 1
+etcd-master1-openshift  request stats                                            6103
+etcd-master2-openshift  waiting for ReadIndex response took too long, retrying    354
+etcd-master2-openshift  etcdserver: request timed out                               3
+etcd-master2-openshift  slow fdatasync                                              7
+etcd-master2-openshift  apply request took too long                             12577
+etcd-master2-openshift  leader is overloaded likely from slow disk                448
+etcd-master2-openshift  elected leader                                              2
+etcd-master2-openshift  lost leader                                                 2
+etcd-master2-openshift  lease not found                                             2
+etcd-master2-openshift  request stats                                           11688
 ----
-====
 
-The data for `configmaps` and `pods` looks pretty spread out across a variety of users. There are no obvious bad actors.
+[#stats]
+== etcd Error Stats
 
-`data by user for configmaps`
+Now that we know there are performance related errors in the pod logs, we need to dig into the severity of the performance issues. To do this we use the *--stats* sub-command. This looks for *Took Too Long* error messages, collects the *expected* time, and then calculates the *maximum* time and when it occurred. It also reports the *minimum* time over the *expected* time, the *median*, and the *average* along with the *count* and then displays the information. It also does the same thing for the *slow fdatasync* error message.
+
+If you encounter a large number (over 100 errors a day average) or your Maximums are near 1 Second or higher, then you want to dig deeper into the etcd performance to see when it is happening and if we see any issues elsewhere in the cluster.
+
+In the below output we can see that *Cluster_2* is seeing significant performance issues on all 3 etcd nodes, while on *Cluster_3* we only see performance issues, though significant, on one node.
+
+.Checking for etcd Error Stats
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path Cluster_2/must-gather.local --stats
+----
+
 [source,bash]
 ----
-16947x               system:serviceaccount:openshift-etcd-operator:etcd-operator
-6470x                user@identity
-5197x                system:serviceaccount:openshift-kube-controller-manager-operator:kube-controller-manager-operator
-4157x                system:serviceaccount:openshift-operators-redhat:elasticsearch-operator
-4149x                system:serviceaccount:openshift-kube-apiserver-operator:kube-apiserver-operator
-3317x                system:serviceaccount:openshift-logging:cluster-logging-operator
-3285x                system:serviceaccount:9b301c-dev:tno
-3131x                system:serviceaccount:devops-archeobot:default
-3045x                system:kube-scheduler
-3016x                system:serviceaccount:openshift-kube-scheduler-operator:openshift-kube-scheduler-operator
+Stats about etcd "apply request took too long" messages: etcd-master0-openshift
+        First Occurrence: 2025-11-17T23:36:03
+        Last Occurrence: 2025-11-18T00:30:53
+        Maximum: 82615.2260ms 2025-11-17T23:50:23
+        Minimum: 200.0120ms
+        Median: 531.3509ms
+        Average: 3519.0608ms
+        Count: 17339
+        Expected: 200ms
+
+Stats about etcd "apply request took too long" messages: etcd-master1-openshift
+        First Occurrence: 2025-11-18T00:05:36
+        Last Occurrence: 2025-11-18T00:31:05
+        Maximum: 23307.2911ms 2025-11-18T00:30:31
+        Minimum: 200.0794ms
+        Median: 478.6989ms
+        Average: 830.3278ms
+        Count: 7087
+        Expected: 200ms
+
+Stats about etcd "apply request took too long" messages: etcd-master2-openshift
+        First Occurrence: 2025-11-17T23:58:06
+        Last Occurrence: 2025-11-18T00:31:27
+        Maximum: 43226.6834ms 2025-11-18T00:04:10
+        Minimum: 200.0175ms
+        Median: 540.8824ms
+        Average: 1761.9831ms
+        Count: 12577
+        Expected: 200ms
 ----
 
-`data by user for pods`
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path Cluster_3/must-gather.local --stats
+----
+
 [source,bash]
 ----
-13218x               system:serviceaccount:openshift-multus:multus
-8808x                system:node:cluster-app-13.dmz
-8763x                system:node:cluster-app-15.dmz
-6592x                system:node:cluster-app-16.dmz
-4805x                system:serviceaccount:openshift-logging:logcollector
-4777x                system:node:cluster-app-07.dmz
-4741x                system:node:cluster-app-12.dmz
-4644x                system:node:cluster-app-03.dmz
-4510x                system:node:cluster-app-31.dmz
-4380x                system:node:cluster-app-26.dmz
+Stats about etcd "apply request took too long" messages: etcd-master1.prod-b.openshift.example.com
+        First Occurrence: 2025-12-03T19:23:37
+        Last Occurrence: 2025-12-03T19:27:05
+        Maximum: 13997.5810ms 2025-12-03T19:25:14
+        Minimum: 201.5809ms
+        Median: 9999.7021ms
+        Average: 9151.5463ms
+        Count: 4907
+        Expected: 200ms
 ----
 
-But for nodes, there is one big outlier in the number of requests being executed. It aligns with the outlier we saw from the previous `--by=user` output.
+[#singleerrors]
+== Searching for Specific Errors
 
-`data by user for nodes`
+etcd has common errors to let you know what issues are affecting your cluster this script lets you look for them quickly to then help determine what problems you should be focusing on.
+
+To do this you run *etcd-ocp-diag.py --path <path_to_must_gather> --ttl* and it will search all of the etcd Pods and return the Pod Name, Date, and the Count.
+
+In addition to *Took Too Long* errors you can also use the following sub-commands:
+
 [source,bash]
 ----
-440987x              system:serviceaccount:openshift-example-sysdig-agent:sysdig-agent
-737x                 system:node:cluster-infra-03.dmz
-736x                 system:node:cluster-infra-04.dmz
-734x                 system:node:cluster-infra-06.dmz
-734x                 system:node:cluster-infra-02.dmz
-452x                 system:node:cluster-app-26.dmz
-449x                 system:node:cluster-app-07.dmz
-441x                 system:node:cluster-app-02.dmz
-437x                 system:node:cluster-app-41.dmz
-437x                 system:node:cluster-app-05.dmz
+  --ttl              Check apply request took too long
+  --heartbeat        Check failed to send out heartbeat
+  --election         Checks for leader elections messages
+  --lost_leader      Checks for lost leader errors
+  --fdatasync        Check slow fdatasync
+  --buffer           Check sending buffer is full
+  --overloaded       Check leader is overloaded likely from slow disk
 ----
 
-So let's take a look at that specific user and see what they are doing. You can do this by passing in the `--user=` flag along with `--by=verb` and `-o top`.
+.Using Sub-Commands to look for Specific Errors
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path Cluster_2/must-gather.local --overloaded
+----
 
-Let's try to answer the following:
-
-What is the user doing? +
-What is the problem? +
-
-.*Click to show some details if you need a hint*
-[%collapsible]
-====
 [source,bash]
 ----
-kubectl-dev_tool audit -f 'audit_logs/kube-apiserver' --user=system:serviceaccount:openshift-example-sysdig-agent:sysdig-agent --by=verb -otop
+POD                     DATE            COUNT
+etcd-master0-openshift  2025-11-18      504
+etcd-master1-openshift  2025-11-18      214
+etcd-master2-openshift  2025-11-17      162
+etcd-master2-openshift  2025-11-18      286
 ----
 
-What we see is very interesting:
-
-. The majority are `GET` requests to the `/proxy/metrics` endpoint of every node. 
-. They're all returning a HTTP `403` errors
-
-[NOTE]
-A HTTP 403 is an HTTP status code meaning access to the requested resource is forbidden. +
-A HTTP 403 is returned when the client is not permitted access to the resource, despite providing valid credentials, typically due issues like insufficient permissions for the authenticated account. 
-
-
-[source,bash,subs="quotes"]
+[.wrap,console,role=execute]
 ----
-Top 10 "GET" (of 440076 total hits):
-   8313x [   274.335µs] [*403*-8312] /api/v1/nodes/cluster-app-38.dmz/proxy/metrics    [system:serviceaccount:openshift-example-sysdig-agent:sysdig-agent]
-   8309x [   272.092µs] [*403*-8308] /api/v1/nodes/cluster-app-25.dmz/proxy/metrics    [system:serviceaccount:openshift-example-sysdig-agent:sysdig-agent]
-   8308x [   270.327µs] [*403*-8307] /api/v1/nodes/cluster-app-02.dmz/proxy/metrics    [system:serviceaccount:openshift-example-sysdig-agent:sysdig-agent]
+etcd-ocp-diag.py --path Cluster_4/must-gather.local --election
 ----
 
-Based on this information, we could conclude that the API was being overloaded with requests from an application called `sysdig` which is a piece of 3rd party software used to monitor the OpenShift cluster. The service account `sysdig-agent` was failing to collect `node` metrics and in turn was spamming the API server.
+[source,bash]
+----
+POD                                     DATE            COUNT
+etcd-ocpmstr1.openshift.example.com     2025-12-08       1
+etcd-ocpmstr2.openshift.example.com     2025-12-08       1
+etcd-ocpmstr3.openshift.example.com     2025-12-08      46
+----
 
-With this information, you can now have an informed discussion with your customer, provide them all of the details of the issue and direct them to open a support case or start a discussion with the 3rd party vendor to address the issue.
-====
+After you return the results for all dates and pods, you can then drill down further by specifying the *--date* and/or the *--pod* command to return the hour and minute the error happened and results just for one specific pod.
 
-I hope you found this introduction to the `kubectl-dev_tool` useful and can leverage it the next time you have an issue!
+In this example we can see that a large number of *Took Too Long* errors occurred on *2025-12-03* and when we drill down into that date using the *--date* option, we can see that node experienced significant performance issues over a short period of time which warrants further investigation in the Must-Gather and with the Customer's infrastructure team.
 
-[TIP]
-====
-You don't need to have an overloaded API or a performance issue to take a look at the audit logs. 
+.Using the Date and Pod Options
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path Cluster_3/must-gather.local --ttl
+----
 
-The audit logs and `kubectl-dev_tool` are equally useful if you want to understand who or what did something in your cluster.
+[source,bash]
+----
+POD                                             DATE            COUNT
+etcd-master1.prod-b.openshift.example.com       2025-12-03      4907
+----
 
-Something or someone deleted your pod, secret, service or other object? That's in the audit logs! Use the `kubectl-dev_tool` to find out who did it and when!
-====
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path Cluster_3/must-gather.local --ttl --date 2025-12-03
+----
+
+[source,bash]
+----
+POD                                             DATE    COUNT   MAX_TIME
+etcd-master1.prod-b.openshift.example.com       19:23    482    13687.0232ms
+etcd-master1.prod-b.openshift.example.com       19:24   1315    13996.3965ms
+etcd-master1.prod-b.openshift.example.com       19:25   1432    13997.5810ms
+etcd-master1.prod-b.openshift.example.com       19:26   1404    13990.8706ms
+etcd-master1.prod-b.openshift.example.com       19:27    274    12668.7780ms
+----
+
+Finally, you can use the *--compare* command to see when errors happened on the same date. You can combine it with the *--date* command to narrow issues down to specifics hours or minutes.
+
+.Using Compare
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path Cluster_2/must-gather.local --ttl --compare
+----
+
+[source,bash]
+----
+Date: 2025-11-17
+POD                            COUNT
+etcd-master0-openshift         10079
+etcd-master2-openshift         646
+
+Date: 2025-11-18
+POD                            COUNT
+etcd-master0-openshift         7260
+etcd-master1-openshift         7087
+etcd-master2-openshift         11931
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path Cluster_2/must-gather.local --ttl --compare --date 2025-11-18
+----
+
+[source,bash]
+----
+Date: 00:00
+POD                            COUNT      MAX_TIME
+etcd-master0-openshift         158        3465.4064ms
+etcd-master2-openshift         121        2342.1259ms
+
+Date: 00:01
+POD                            COUNT      MAX_TIME
+etcd-master0-openshift         308        1403.4716ms
+etcd-master2-openshift         213        1148.7342ms
+
+Date: 00:02
+POD                            COUNT      MAX_TIME
+etcd-master0-openshift         577        1453.5319ms
+etcd-master2-openshift         593        1384.3426ms
+
+Date: 00:03
+POD                            COUNT      MAX_TIME
+etcd-master0-openshift         204        2280.3111ms
+etcd-master2-openshift         327        31136.6423ms
+
+Date: 00:04
+POD                            COUNT      MAX_TIME
+etcd-master0-openshift         73         520.2907ms
+etcd-master2-openshift         1154       43226.6834ms
+
+Date: 00:05
+POD                            COUNT      MAX_TIME
+etcd-master0-openshift         1256       1981.6568ms
+etcd-master1-openshift         352        1140.6648ms
+etcd-master2-openshift         1245       4330.4708ms
+
+Date: 00:06
+POD                            COUNT      MAX_TIME
+etcd-master0-openshift         489        1660.3067ms
+etcd-master1-openshift         475        1766.2286ms
+etcd-master2-openshift         296        1592.4008ms
+
+Date: 00:07
+POD                            COUNT      MAX_TIME
+etcd-master0-openshift         479        7130.0045ms
+etcd-master1-openshift         463        4976.1788ms
+etcd-master2-openshift         475
+...
+----
+
+Debugging etcd can be complex and there are often a handful of potential root causes. If you find a customer cluster that is showing signs of etcd performance issues, the best course of action is to open a support ticket to engage with our experts. You can also determine next steps by reviewing our detailed etcd debugging article found at https://access.redhat.com/articles/6271341
+
+[#labs]
+== Lab Scenarios
+
+=== Scenario 1
+The Customer reports cluster performance was bad around midnight from *2025-11-17* into *2025-11-18*. They had jobs fail, connectivity issues, and are not sure what the cause is. Look at the *errors* and *stats* for the etcd cluster. Next look for any *overloaded* messages using the *--overloaded* flag. Finally, look at the *Took Too Long* messages using the *--ttl* option and compare them using *--date* and *--compare* to see if it's on Node or all of the Nodes.
+
+
+.Scenario 1
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_2/must-gather.local/ --errors
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_2/must-gather.local/ --stats
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_2/must-gather.local/ --ttl
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_2/must-gather.local/ --overloaded --date 2025-11-17
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_2/must-gather.local/ --overloaded --date 2025-11-18
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_2/must-gather.local/ --ttl --date 2025-11-17 --compare
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_2/must-gather.local/ --ttl --date 2025-11-17
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_2/must-gather.local/ --ttl --date 2025-11-17 --compare
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_2/must-gather.local/ --ttl --date 2025-11-18
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_2/must-gather.local/ --ttl --date 2025-11-18 --compare
+----
+
+=== Scenario 2
+The customer reported a couple errors popped up on the cluster, they had a few connection issues, and then it went back to normal. They need someone to look into the cluster and see what they can find.
+
+Like in the previous scenario, let's take a look at the *stats* and *errors, and then try to pinpoint when the issue happened and where the customer can investigate next.
+
+.Scenario 2
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_3/must-gather.local/ --errors
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_3/must-gather.local/ --stats
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_3/must-gather.local/ --ttl
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_3/must-gather.local/ --ttl --date 2025-12-03
+----
+
+=== Scenario 3
+This is a tricky situation. Checking the *--stats* we can see etcd node 2 and 3 are experiencing significant performance issues but node 1 is running as expected.
+
+In this scenario we will need to look a range and a pattern to then help narrow down why these nodes are having such high performance issues. Look for a pattern starting on *2025-12-08* and going into *2025-12-09*.
+
+.Scenario 3
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_4/must-gather.local/ --errors
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_4/must-gather.local/ --stats
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_4/must-gather.local/ --ttl --pod etcd-ocpmstr2.openshift.example.com --date 2025-12-08
+----
+
+[.wrap,console,role=execute]
+----
+etcd-ocp-diag.py --path ./Cluster_4/must-gather.local/ --ttl --pod etcd-ocpmstr2.openshift.example.com --date 2025-12-09
+----

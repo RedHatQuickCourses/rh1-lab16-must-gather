@@ -1,7 +1,7 @@
 ---
 site:
-  title: Anatomy of a Must-Gather Lab
-  url: https://redhat-scholars.github.io/course-template
+  title: Beyond the Basics - Advanced OpenShift Troubleshooting Techniques
+  url: https://demo.redhat.com
   start_page: modules::index.adoc
 
 content:
@@ -11,7 +11,7 @@ content:
 
 ui:
   bundle:
-    url: https://github.com/rhpds/rhdp_showroom_theme/releases/download/v0.0.1/ui-bundle.zip
+    url: https://github.com/rhpds/rhdp_showroom_theme/releases/download/rh-one-2025/ui-bundle.zip
     snapshot: true
   supplemental_files:
     - path: ./content/supplemental-ui
@@ -26,7 +26,7 @@ runtime:
 antora:
   extensions:
     - require: ./content/lib/dev-mode.js
-      enabled: false
+      enabled: true
 
 output:
   dir: ./www
